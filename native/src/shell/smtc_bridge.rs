@@ -1,4 +1,4 @@
-// the shell's side of windows' media controls, keeping the taskbar and other media apps in step with the player
+// the shell's side of windows' and macos' media controls, keeping the taskbar, control center and other media apps in step with the player
 
 use std::time::{Duration, Instant};
 

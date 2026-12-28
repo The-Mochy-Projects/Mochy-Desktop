@@ -1,4 +1,4 @@
-// windows' system media controls
+// the system media controls, windows' smtc and macos' now playing
 
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
