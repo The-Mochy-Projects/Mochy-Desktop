@@ -85,6 +85,8 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# now playing in control center and the media keys
+souvlaki = { version = "0.9.3", default-features = false }
 # finder style unified toolbar inset for the macos traffic lights, already pulled in by winit
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSToolbar", "NSView", "NSWindow"] }

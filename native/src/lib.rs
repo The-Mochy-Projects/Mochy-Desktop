@@ -17,7 +17,7 @@ mod mcp;
 mod mpris;
 mod pages;
 mod shell;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod smtc;
 mod system;
 mod theme;
@@ -777,7 +777,7 @@ impl Running {
             shell.start_tray();
             shell
         };
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         let shell = {
             let mut shell = shell;
             shell.start_smtc(window_hwnd(&window));
@@ -1369,6 +1369,12 @@ fn window_hwnd(window: &Window) -> Option<*mut std::ffi::c_void> {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut std::ffi::c_void),
         _ => None,
     }
+}
+
+// now playing belongs to the whole app on macos, so there is no window to hand over
+#[cfg(target_os = "macos")]
+fn window_hwnd(_window: &Window) -> Option<*mut std::ffi::c_void> {
+    Some(std::ptr::null_mut())
 }
 
 // asks windows to trim unused working set pages while minimised or unfocused

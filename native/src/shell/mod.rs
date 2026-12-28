@@ -26,7 +26,7 @@ mod remote;
 pub(crate) mod hangul;
 pub(crate) mod romanize;
 mod settings;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod smtc_bridge;
 mod settings_integrations;
 mod settings_modules;
@@ -241,7 +241,7 @@ pub struct Shell {
     images: Images,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     mpris: mpris_bridge::MprisState,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     smtc: smtc_bridge::SmtcState,
     #[cfg(any(target_os = "linux", windows))]
     tray: tray_bridge::TrayState,
@@ -418,7 +418,7 @@ impl Shell {
             images: Images::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             mpris: mpris_bridge::MprisState::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             smtc: smtc_bridge::SmtcState::default(),
             #[cfg(any(target_os = "linux", windows))]
             tray: tray_bridge::TrayState::default(),
@@ -563,7 +563,7 @@ impl Shell {
         self.poll_mpris();
         #[cfg(any(target_os = "linux", windows))]
         self.poll_tray();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.poll_smtc();
         // compile the full player's warp and lyrics bloom shaders only once they're actually needed
         if self.warp.is_none() && (self.full_open || self.full_progress.is_some()) {
@@ -940,7 +940,7 @@ impl Shell {
         self.poll_mpris();
         #[cfg(any(target_os = "linux", windows))]
         self.poll_tray();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.poll_smtc();
         let replies: Vec<Reply> = self.backend.replies().collect();
         for reply in replies {
@@ -954,7 +954,7 @@ impl Shell {
         self.sync_mpris();
         #[cfg(any(target_os = "linux", windows))]
         self.sync_tray();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.sync_smtc();
     }
 
@@ -1460,7 +1460,7 @@ impl Shell {
         self.sync_mpris();
         #[cfg(any(target_os = "linux", windows))]
         self.sync_tray();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         self.sync_smtc();
     }
 
