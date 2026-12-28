@@ -350,6 +350,10 @@ impl ApplicationHandler for App {
         let scale = window.scale_factor();
         match event {
             WindowEvent::CloseRequested => {
+                // closing hides the whole app on a mac, so the music keeps going and the dock icon brings it back, cmd+q still quits
+                #[cfg(target_os = "macos")]
+                winit::platform::macos::ActiveEventLoopExtMacOS::hide_application(event_loop);
+                #[cfg(not(target_os = "macos"))]
                 if !r.close_to_tray() {
                     event_loop.exit();
                 }
@@ -501,6 +505,14 @@ impl ApplicationHandler for App {
                         r.dirty = true;
                         return;
                     }
+                }
+                // winit's mac menu has no close item, so cmd+w is handled here, even while typing in a field
+                #[cfg(target_os = "macos")]
+                if r.modifiers.super_key() && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("w")) {
+                    if !event.repeat {
+                        winit::platform::macos::ActiveEventLoopExtMacOS::hide_application(event_loop);
+                    }
+                    return;
                 }
                 // media keys work even while typing in a field, like they do in every other player
                 if let Some(media) = media_shortcut(&event.logical_key) {
