@@ -517,7 +517,8 @@ impl Engine {
         }
 
         let draw_self = on_screen && look.opacity > 0.001;
-        let moved = draw_self && (look.scale != 1.0 || look.offset != (0.0, 0.0));
+        // Children still paint in layout coordinates when their parent moves offscreen.
+        let moved = (draw_self || !el.children.is_empty()) && (look.scale != 1.0 || look.offset != (0.0, 0.0));
         if moved {
             p.scene.push_transform(look.scale, (rect.x + rect.w * look.pivot.0, rect.y + rect.h * look.pivot.1), look.offset);
         }
@@ -701,6 +702,21 @@ mod tests {
         let space = Size { width: AvailableSpace::Definite(w), height: AvailableSpace::Definite(h) };
         tree.compute_layout_with_measure(node, space, |input, _, _, style| compute_leaf_layout(input, style, |_, _| 0.0, |_, _| Size::ZERO)).unwrap();
         (tree, node)
+    }
+
+    #[test]
+    fn a_row_shifted_out_of_view_does_not_flash_its_children_in_place() {
+        let mut scene = Scene::new();
+        let mut text = TextSystem::new();
+        let icons = Icons::new();
+        for (dy, visible) in [(0.0, true), (24.0, true), (48.0, false), (-48.0, false), (0.0, true)] {
+            scene.begin(120.0, 32.0, 1.0);
+            let child = div().size(120.0, 32.0).bg(Color::WHITE);
+            let root = col().clip().child(div().size(120.0, 32.0).offset(0.0, dy).child(child));
+            let mut painter = Painter { scene: &mut scene, text: &mut text, icons: &icons };
+            Engine::default().run(root, Rect::new(0.0, 0.0, 120.0, 32.0), &mut painter, &mut Vec::new(), &mut HashMap::new());
+            assert_eq!(!scene.quads.is_empty(), visible, "row offset {dy}");
+        }
     }
 
     #[test]
