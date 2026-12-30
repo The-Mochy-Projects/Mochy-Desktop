@@ -107,6 +107,14 @@ impl StreamBuffer {
         }
     }
 
+    // all of the song is here, so nothing that goes wrong from now on is the download's fault
+    pub fn complete(&self) -> bool {
+        match &self.backing {
+            Backing::Memory { bytes, .. } => bytes.lock().map(|b| b.done && !b.failed).unwrap_or(false),
+            Backing::File { .. } => true,
+        }
+    }
+
     // enough of the song is here to start it without waiting on the network
     pub fn has_enough(&self, bytes_needed: usize) -> bool {
         match &self.backing {
@@ -265,6 +273,20 @@ mod tests {
         t.join().unwrap();
         assert_eq!(all, b"abcdef");
         assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 4);
+    }
+
+    #[test]
+    fn only_a_finished_download_counts_as_complete() {
+        let buffer = StreamBuffer::new();
+        buffer.set_total(3);
+        buffer.push(b"abc");
+        assert!(!buffer.complete());
+        buffer.finish(true);
+        assert!(buffer.complete());
+        let cut = StreamBuffer::new();
+        cut.push(b"ab");
+        cut.finish(false);
+        assert!(!cut.complete());
     }
 
     #[test]

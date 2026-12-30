@@ -76,6 +76,18 @@ const LINK_WAIT_SECS: f32 = 40.0;
 // a song that played this far proves the speaker and the connection work again
 const PLAYING_AGAIN_SECS: f64 = 2.0;
 
+// a song that stops this far in is picked up from where it was, before that there's nothing worth keeping
+const MIDWAY_SECS: f64 = 0.5;
+
+// times in a row a song may be picked up again before it's skipped, so one that always stops doesn't hold up the queue forever
+const RESUMES_IN_A_ROW: u8 = 2;
+
+// a song that played on this long after being picked up is fine again, so an hour long mix isn't skipped for a few drops far apart
+const STEADY_SECS: f64 = 20.0;
+
+// the wait before picking it up a second time, with no connection at all the first try fails at once and the wi-fi needs a moment to come back
+const RESUME_WAIT_SECS: f32 = 10.0;
+
 // how often the queue and the playhead are written down while a song plays, for "Save last state"
 const SESSION_SAVE_SECS: f32 = 10.0;
 
@@ -99,11 +111,15 @@ pub(crate) struct PlayQueue {
     // the queue ran out while more were on their way, so the first new one plays as soon as it lands
     pub resume_on_more: bool,
     pub misses: u8,
-    // where the playhead last moved and when, to notice a song that silently stopped
-    pub stall: Option<(f64, f32)>,
+    // where the playhead and the download last moved and when, to notice a song that silently stopped
+    pub stall: Option<(f64, u64, f32)>,
+    // times in a row the current song was picked up again after its download stopped, the second it was last picked up from, and when the next try is due while it waits for one
+    pub resumes: u8,
+    pub resumed_at: f64,
+    pub resume_due: Option<f32>,
     // songs that failed one after another, back to zero once one really plays
     pub failures: u8,
-    // the song restored from last time and the second to start it from once its stream lands
+    // the song restored from last time (or picked up again partway) and the second to start it from once its stream lands
     pub seek_on_load: Option<(String, f64)>,
     pub handoff: Option<String>,
     pub handoff_staged: bool,
@@ -113,6 +129,82 @@ pub(crate) struct PlayQueue {
     // what was last written down for "Save last state": song, index, queue length and paused, and when
     pub saved: Option<(String, usize, usize, bool)>,
     pub saved_at: f32,
+}
+
+impl PlayQueue {
+    // true when a song that stopped at this second gets another try from there, counting it, and false when it should be given up on
+    fn take_resume(&mut self, at: f64, fully_downloaded: bool) -> bool {
+        let again = at >= MIDWAY_SECS && !fully_downloaded && self.resumes < RESUMES_IN_A_ROW;
+        if again {
+            self.resumes += 1;
+            self.resumed_at = at;
+        }
+        again
+    }
+
+    // a song that got well past where it was picked up has all its tries back
+    fn played_on_to(&mut self, at: f64) {
+        if at - self.resumed_at > STEADY_SECS {
+            self.resumes = 0;
+        }
+    }
+
+    // seconds since the playhead or the download last moved, a song still being fetched up to the second it's picked up from isn't stuck
+    fn stuck_for(&mut self, at: f64, downloaded: u64, now: f32) -> f32 {
+        match self.stall {
+            Some((was, had, since)) if (at - was).abs() < 0.01 && had == downloaded => now - since,
+            _ => {
+                self.stall = Some((at, downloaded, now));
+                0.0
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    #[test]
+    fn a_song_cut_partway_gets_a_few_tries_and_then_is_given_up_on() {
+        let mut play = PlayQueue::default();
+        for _ in 0..RESUMES_IN_A_ROW {
+            assert!(play.take_resume(93.0, false));
+        }
+        assert!(!play.take_resume(93.0, false));
+    }
+
+    #[test]
+    fn a_long_song_survives_any_number_of_drops_far_apart() {
+        let mut play = PlayQueue::default();
+        for drop in 1..=10 {
+            let at = drop as f64 * 600.0;
+            play.played_on_to(at);
+            assert!(play.take_resume(at, false));
+        }
+        play.played_on_to(6001.0);
+        assert!(play.take_resume(6001.0, false));
+        play.played_on_to(6002.0);
+        assert!(!play.take_resume(6002.0, false));
+    }
+
+    #[test]
+    fn a_song_that_never_started_or_is_all_here_is_not_picked_up() {
+        let mut play = PlayQueue::default();
+        assert!(!play.take_resume(0.0, false));
+        assert!(!play.take_resume(93.0, true));
+        assert_eq!(play.resumes, 0);
+    }
+
+    #[test]
+    fn a_download_still_moving_is_not_stuck() {
+        let mut play = PlayQueue::default();
+        assert_eq!(play.stuck_for(93.0, 100, 0.0), 0.0);
+        assert_eq!(play.stuck_for(93.0, 100, 11.0), 11.0);
+        assert_eq!(play.stuck_for(93.0, 200, 12.0), 0.0);
+        assert_eq!(play.stuck_for(93.0, 200, 20.0), 8.0);
+        assert_eq!(play.stuck_for(93.5, 200, 21.0), 0.0);
+    }
 }
 
 impl Shell {
@@ -361,6 +453,7 @@ impl Shell {
         let promoted = tag.is_none() && !fresh && self.play.queued_id.as_deref() == Some(song.id.as_str()) && self.player.play_queued();
         if !promoted {
             self.player.stop();
+            self.player.clear_error();
             if tag.is_none() && !fresh && self.play.want_next.as_deref() == Some(song.id.as_str()) {
                 // its stream is already on the way, so it plays as soon as it lands
                 self.play.want_next = None;
@@ -377,6 +470,8 @@ impl Shell {
     // everything that follows a new song, whether it was picked or the speaker moved on to it by itself
     fn begin_song(&mut self, song: SongItem) {
         self.play.handoff = None;
+        self.play.resumes = 0;
+        self.play.resume_due = None;
         self.translated_lyrics = None;
         // stop the old song's video decoders right away so background track skips never leave worker threads running
         if let Some(mut old) = self.canvas.take() {
@@ -566,8 +661,15 @@ impl Shell {
 
     // moves this computer's own player, kept inside the song, and tells mpris so its clock jumps too
     pub(crate) fn seek_here(&mut self, to: f64) {
-        let dur = self.player.duration();
+        // nothing is loaded while a song waits to be picked up, so it starts from the new second once it is
+        let waiting = self.restored_at().is_some();
+        let dur = if waiting { self.duration() } else { self.player.duration() };
         let target = if dur > 0.0 { to.clamp(0.0, dur) } else { to.max(0.0) };
+        if waiting {
+            if let Some((_, at)) = &mut self.play.seek_on_load {
+                *at = target;
+            }
+        }
         self.player.seek(target);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.note_mpris_seek(target);
@@ -599,7 +701,12 @@ impl Shell {
                     let duration = song.duration.or(listed(self)).unwrap_or(0.0);
                     self.stream_meta = Some(song.meta);
                     let at = self.play.seek_on_load.take_if(|(id, _)| *id == song_id).map_or(0.0, |(_, at)| at);
+                    // a song paused while it was being picked up again stays paused
+                    let paused = self.play.resumes > 0 && self.player.paused();
                     self.player.load_at(song.buffer, duration, loudness, at);
+                    if paused {
+                        self.player.set_paused(true);
+                    }
                     // the stall clock starts over now the song is here, so the wait for its link isn't counted twice
                     self.play.stall = None;
                 }
@@ -607,7 +714,12 @@ impl Shell {
                     self.play.handoff_error = Some(message);
                     self.push_player_mirror(true);
                 }
-                Err(message) => self.playback_failed(message),
+                // no link while picking a song up again is most likely the same connection still being down
+                Err(message) => {
+                    if self.play.resumes == 0 || !self.resume_song(&message) {
+                        self.playback_failed(message);
+                    }
+                }
             }
             return;
         }
@@ -811,7 +923,9 @@ impl Shell {
         if let Some(message) = self.player.error() {
             if self.reported.as_deref() != Some(message.as_str()) {
                 self.reported = Some(message.clone());
-                self.playback_failed(message);
+                if !self.resume_song(&message) {
+                    self.playback_failed(message);
+                }
             }
         }
         if self.player.take_switched() {
@@ -838,6 +952,7 @@ impl Shell {
                 // Restart the current song by re-streaming it (seek doesn't work on all streams)
                 if let Some(song) = self.current.clone() {
                     self.play.want_now = Some(song.id.clone());
+                    self.play.resumes = 0;
                     self.backend.stream(&song, high_quality_stream(&self.settings), false);
                 }
             } else if self.repeat == REPEAT_ALL {
@@ -855,8 +970,15 @@ impl Shell {
         }
         self.prefetch_next();
         self.keep_queue_full();
+        if self.play.resume_due.is_some_and(|due| now >= due) {
+            self.play.resume_due = None;
+            self.ask_again();
+        }
         self.watch_stall(now);
-        if self.play.failures > 0 && self.player.position() > PLAYING_AGAIN_SECS {
+        if self.play.resumes > 0 && self.player.has_played_samples() {
+            self.play.played_on_to(self.player.position());
+        }
+        if self.play.failures > 0 && self.player.has_played_samples() && self.player.position() > PLAYING_AGAIN_SECS {
             self.play.failures = 0;
         }
         let (position, duration, playing) = (self.player.position(), self.player.duration(), self.playing());
@@ -909,23 +1031,52 @@ impl Shell {
         let timeout = pref_f32(&self.settings, &["playback", "skipTimeoutSecs"], 12.0).clamp(5.0, 60.0);
         // without this a slow answer from youtube got the song skipped before the backend could even say why
         let timeout = if self.player.has_song() { timeout } else { timeout.max(LINK_WAIT_SECS) };
-        let at = self.player.position();
-        match self.play.stall {
-            Some((was, since)) if (at - was).abs() < 0.01 => {
-                if now - since > timeout {
-                    self.play.stall = None;
-                    let message = if at < 0.5 { "This song took too long to start." } else { "This song stopped loading partway through." };
-                    self.playback_failed(message.into());
-                }
+        let at = self.position();
+        if self.play.stuck_for(at, self.player.downloaded(), now) > timeout {
+            self.play.stall = None;
+            let message = if at < MIDWAY_SECS { "This song took too long to start." } else { "This song stopped loading partway through." };
+            if !self.resume_song(message) {
+                self.playback_failed(message.into());
             }
-            _ => self.play.stall = Some((at, now)),
         }
+    }
+
+    // a song whose download stopped partway starts again from the same second over a fresh link and new connections, false when it can't or has had its tries
+    fn resume_song(&mut self, why: &str) -> bool {
+        let Some(song) = self.current.clone() else { return false };
+        let (at, downloaded) = (self.position(), self.player.downloaded());
+        if !self.play.take_resume(at, self.player.fully_downloaded()) {
+            return false;
+        }
+        let tries = self.play.resumes;
+        crate::diag::log(&format!("picking {} up again at {at:.1}s, try {tries} of {RESUMES_IN_A_ROW}, {downloaded} bytes were here: {why}", song.id));
+        self.player.stop();
+        self.player.clear_error();
+        self.fresh_connections();
+        self.reported = None;
+        self.play.stall = None;
+        self.play.seek_on_load = Some((song.id.clone(), at));
+        self.play.want_now = Some(song.id);
+        if tries > 1 {
+            self.play.resume_due = Some(self.clock_at + RESUME_WAIT_SECS);
+        } else {
+            self.ask_again();
+        }
+        true
+    }
+
+    // asks for the current song's stream once more, unless it was stopped or changed while it waited
+    fn ask_again(&mut self) {
+        let Some(song) = self.current.clone().filter(|s| self.play.want_now.as_deref() == Some(s.id.as_str())) else { return };
+        self.backend.stream(&song, high_quality_stream(&self.settings), true);
     }
 
     // a song that couldn't play, the popup says so and the next song starts, unless people asked otherwise or the last few failed too
     pub(crate) fn playback_failed(&mut self, message: String) {
         let (title, song_id) = self.current.as_ref().map_or_else(|| (crate::i18n::tr_str("This song").to_string(), String::new()), |s| (s.title.clone(), s.id.clone()));
-        crate::diag::log(&format!("couldn't play {song_id}: {message}"));
+        crate::diag::log(&format!("couldn't play {song_id}: {message} ({:.1}s of {:.1}s, {} bytes)", self.position(), self.duration(), self.player.downloaded()));
+        let left_at = self.position();
+        let cut = left_at >= MIDWAY_SECS && !self.player.fully_downloaded();
         self.player.stop();
         self.play.want_now = None;
         self.play.failures = self.play.failures.saturating_add(1);
@@ -943,6 +1094,10 @@ impl Shell {
             self.alert = Some(Alert::problem(format!("Skipped \u{201c}{title}\u{201d}"), format!("{message} The next song is playing instead."), vec![AlertAction::Retry, AlertAction::Dismiss]));
             self.alert_song = Some(failed);
         } else {
+            // it stays the current song, so play carries on from where it was cut
+            if cut {
+                self.play.seek_on_load = Some((song_id, left_at));
+            }
             let message = if in_a_row { format!("{message} The last few songs didn't play either, so playback stopped here instead of skipping on.") } else { message };
             self.alert = Some(Alert::problem(format!("Couldn't play \u{201c}{title}\u{201d}"), message, vec![AlertAction::Skip, AlertAction::Retry]));
         }
@@ -951,6 +1106,11 @@ impl Shell {
     // what reopening the app used to fix, a new speaker and decoder, new connections to youtube and no song fetched early over the old ones
     fn start_fresh(&mut self) {
         self.player.reset();
+        self.fresh_connections();
+    }
+
+    // new connections to youtube, and no song fetched early over the old ones
+    fn fresh_connections(&mut self) {
         self.backend.recover();
         self.play.want_next = None;
         self.play.queued_id = None;

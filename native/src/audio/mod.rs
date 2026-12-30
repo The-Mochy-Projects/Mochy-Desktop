@@ -148,6 +148,8 @@ pub struct Player {
     output: Option<output::Output>,
     current: Option<Song>,
     queued: Option<Song>,
+    // the second the current song was asked to start from, which is where it is until the decoder gets there
+    start_at: f64,
     volume: f32,
     transfer_muted: bool,
     eq: eq::EqSettings,
@@ -193,6 +195,7 @@ impl Player {
             output: None,
             current: None,
             queued: None,
+            start_at: 0.0,
             volume: 1.0,
             transfer_muted: false,
             eq: eq::EqSettings::default(),
@@ -257,9 +260,7 @@ impl Player {
             self.stalled = Some(Stalled { at: position, since, tried: now });
             return;
         }
-        if let Ok(mut e) = self.shared.error.lock() {
-            *e = None;
-        }
+        self.clear_error();
         self.let_go(Some(&song.source));
         self.shared.paused.store(false, Ordering::Release);
         self.shared.switched.store(false, Ordering::Release);
@@ -381,6 +382,9 @@ impl Player {
         if self.current.is_none() {
             return 0.0;
         }
+        if !self.loaded() {
+            return self.start_at;
+        }
         let rate = self.output.as_ref().map_or(48_000, |o| o.rate) as f64;
         let base = self.shared.base_ms.load(Ordering::Acquire) as f64 / 1000.0;
         let position = base + self.shared.played.load(Ordering::Acquire) as f64 / rate;
@@ -394,6 +398,16 @@ impl Player {
 
     pub fn has_song(&self) -> bool {
         self.current.is_some()
+    }
+
+    // how much of the current song has been downloaded, so one that's still arriving isn't taken for a stuck one
+    pub fn downloaded(&self) -> u64 {
+        self.current.as_ref().map_or(0, |s| s.source.len())
+    }
+
+    // the whole current song is here, so if it stops the download isn't why
+    pub fn fully_downloaded(&self) -> bool {
+        self.current.as_ref().is_some_and(|s| s.source.complete())
     }
 
     // waiting for a sound output to come back, so the song isn't stuck, only silent until it does
@@ -426,8 +440,13 @@ impl Player {
         self.current.is_some() && !self.paused() && !self.has_played_samples() && self.error().is_none()
     }
 
-    pub fn has_played_samples(&self) -> bool {
+    // the decoder has opened the last song it was handed and is at the second it was asked for
+    fn loaded(&self) -> bool {
         self.shared.loaded_generation.load(Ordering::Acquire) == self.shared.load_generation.load(Ordering::Acquire)
+    }
+
+    pub fn has_played_samples(&self) -> bool {
+        self.loaded()
             && !self.shared.flush.load(Ordering::Acquire)
             && self.shared.played.load(Ordering::Acquire) > 0
     }
@@ -441,6 +460,13 @@ impl Player {
         let failed_download = self.current.as_ref().is_some_and(|s| s.source.failed() && s.source.len() == 0);
         let message = self.shared.error.lock().ok().and_then(|e| e.clone());
         message.or_else(|| failed_download.then(|| "Couldn't play this song. Check your connection and try again.".to_string()))
+    }
+
+    // forgets what went wrong with the last song, or the one after it would be blamed for the same thing
+    pub fn clear_error(&self) {
+        if let Ok(mut e) = self.shared.error.lock() {
+            *e = None;
+        }
     }
 
     // opens the sound output again when it went away, went quiet or the system's default output changed, true when it did
@@ -541,8 +567,9 @@ impl Player {
         }
     }
 
-    fn send_load(&self, song: &Song, position: f64) {
+    fn send_load(&mut self, song: &Song, position: f64) {
         let position = if song.duration > 0.0 { position.min((song.duration - 0.05).max(0.0)) } else { position };
+        self.start_at = position;
         let generation = self.shared.load_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.send(Command::Load { buffer: song.source.clone(), gain: song.gain, duration: song.duration, position, generation });
     }
