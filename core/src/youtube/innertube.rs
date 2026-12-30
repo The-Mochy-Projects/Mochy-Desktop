@@ -1189,41 +1189,51 @@ impl InnerTube {
         let clients = [YouTubeClient::VISION_OS, YouTubeClient::IPAD_OS];
         let port = self.get_proxy_port().await;
 
-        for client in &clients {
-            let response = match self.player_with_retry(client, video_id).await {
-                Ok(r) => r,
-                Err(reason) => {
-                    reasons.push(format!("{}: {}", client.name, reason));
+        // youtube often hands out a link that only serves the first megabyte, or turns the visitor away, and asking again as a fresh visitor usually gets a working link
+        for attempt in 0..5 {
+            for client in &clients {
+                if attempt > 0 {
+                    self.reset_visitor_for(client).await;
+                }
+                let response = match self.player_with_retry(client, video_id).await {
+                    Ok(r) => r,
+                    Err(reason) => {
+                        reasons.push(format!("{}: {}", client.name, reason));
+                        continue;
+                    }
+                };
+
+                let Some((mut info, size, init_end)) =
+                    self.pick_stream(&response, client, prefer_high_quality, quality, video_id, port)
+                else {
+                    reasons.push(format!("{}: no playable stream found", client.name));
+                    continue;
+                };
+                let (whole, patched_init) = tokio::join!(
+                    self.serves_whole_song(&info, size),
+                    self.fetch_patched_init(&info, init_end)
+                );
+                if !whole {
+                    reasons.push(format!("{}: only serves the start of the song", client.name));
                     continue;
                 }
-            };
-
-            let Some((mut info, size, init_end)) =
-                self.pick_stream(&response, client, prefer_high_quality, quality, video_id, port)
-            else {
-                reasons.push(format!("{}: no playable stream found", client.name));
-                continue;
-            };
-            let (whole, patched_init) = tokio::join!(
-                self.serves_whole_song(&info, size),
-                self.fetch_patched_init(&info, init_end)
-            );
-            if !whole {
-                reasons.push(format!("{}: only serves the start of the song", client.name));
-                continue;
+                info.patched_init = patched_init;
+                // prune expired links and cap the cache so long sessions never pile up stream entries
+                let mut cache = self.stream_cache.write().await;
+                cache.retain(|_, v| v.expires_at_unix > now_unix);
+                while cache.len() >= 48 {
+                    let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.expires_at_unix).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    cache.remove(&oldest);
+                }
+                cache.insert(video_id.to_string(), info.clone());
+                return Ok(info);
             }
-            info.patched_init = patched_init;
-            // prune expired links and cap the cache so long sessions never pile up stream entries
-            let mut cache = self.stream_cache.write().await;
-            cache.retain(|_, v| v.expires_at_unix > now_unix);
-            while cache.len() >= 48 {
-                let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.expires_at_unix).map(|(k, _)| k.clone()) else {
-                    break;
-                };
-                cache.remove(&oldest);
+            // a short breather between rounds keeps youtube from treating the retries as a flood
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
             }
-            cache.insert(video_id.to_string(), info.clone());
-            return Ok(info);
         }
 
         Err(reasons
