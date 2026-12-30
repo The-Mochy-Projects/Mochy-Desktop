@@ -369,6 +369,8 @@ pub struct LinkHub {
     skews: std::sync::Mutex<HashMap<String, i64>>,
     // turned away by a device too old to say why, how many times in a row and since when
     strikes: std::sync::Mutex<HashMap<String, (u32, i64)>>,
+    // when each hello failure line was last written, so an away phone doesn't fill the log every heartbeat
+    hello_notes: std::sync::Mutex<HashMap<(String, String), i64>>,
     // the device's library sum at its last good sync, to tell whether there's anything new to pull
     synced_lib: RwLock<HashMap<String, String>>,
     // last playlists fingerprint pushed to each paired device so cover/name edits sync promptly over LAN
@@ -386,6 +388,19 @@ pub struct LinkHub {
     // the app's own version, which the phone shows next to this computer's name
     app_version: OnceLock<&'static str>,
     name_cache: std::sync::RwLock<String>,
+}
+
+// true when this hello failure line is new for the device or its last identical one is old enough to print again
+fn hello_note_due(notes: &mut HashMap<(String, String), i64>, id: &str, line: &str, now: i64) -> bool {
+    const REPEAT_GAP_MS: i64 = 5 * 60_000;
+    let key = (id.to_string(), line.to_string());
+    if let Some(at) = notes.get(&key) {
+        if now - *at < REPEAT_GAP_MS {
+            return false;
+        }
+    }
+    notes.insert(key, now);
+    true
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -718,6 +733,7 @@ impl LinkHub {
             skews: std::sync::Mutex::new(HashMap::new()),
             returned: Mutex::new(HashSet::new()),
             strikes: std::sync::Mutex::new(HashMap::new()),
+            hello_notes: std::sync::Mutex::new(HashMap::new()),
             synced_lib: RwLock::new(HashMap::new()),
             pushed_lists: RwLock::new(HashMap::new()),
             synced_rev: RwLock::new(HashMap::new()),
@@ -755,6 +771,16 @@ impl LinkHub {
     // a line for the app's log file; eprintln goes nowhere in a windows gui build
     fn note(&self, line: impl Into<String>) {
         self.emit("link://log", Value::String(format!("[link] {}", line.into())));
+    }
+
+    // the same hello failure while a device stays away is only written every few minutes instead of every heartbeat
+    fn hello_note(&self, id: &str, line: String) {
+        if let Ok(mut notes) = self.hello_notes.lock() {
+            if !hello_note_due(&mut notes, id, &line, now_ms()) {
+                return;
+            }
+        }
+        self.note(line);
     }
 
     // brings the link up, the server, the wi-fi watch, the hello loop and the remote's poll, and its events go to emit
@@ -2031,6 +2057,9 @@ impl LinkHub {
                         if let Ok(mut strikes) = self.strikes.lock() {
                             strikes.remove(id);
                         }
+                        if let Ok(mut notes) = self.hello_notes.lock() {
+                            notes.retain(|(device, _), _| device != id);
+                        }
                         let hello: Value = r.json().await.unwrap_or(Value::Null);
                         self.mark_live(id, &host, port, Some(&hello)).await;
                         return Some(hello);
@@ -2045,11 +2074,11 @@ impl LinkHub {
                         Turned::Elsewhere => break,
                     },
                     Ok(r) => {
-                        self.note(format!("hello to {} at {host}:{port} answered {}", device.name, r.status()));
+                        self.hello_note(id, format!("hello to {} at {host}:{port} answered {}", device.name, r.status()));
                         break;
                     }
                     Err(e) => {
-                        self.note(format!("hello to {} at {host}:{port} failed: {e}", device.name));
+                        self.hello_note(id, format!("hello to {} at {host}:{port} failed: {e}", device.name));
                         break;
                     }
                 }
@@ -3107,6 +3136,20 @@ mod tests {
         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(192, 168, 1, 20)).map(|(r, _)| r), Some(0));
         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(10, 106, 52, 188)).map(|(r, _)| r), Some(1));
         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(100, 74, 68, 119)).map(|(r, _)| r), Some(3));
+    }
+
+    #[test]
+    fn repeated_hello_failures_are_throttled_per_device_and_line() {
+        let mut notes = HashMap::new();
+        // the same heartbeat tries every address of the device, so each address is throttled on its own
+        assert!(hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 1_000));
+        assert!(hello_note_due(&mut notes, "phone", "failed at 192.168.1.1", 1_000));
+        assert!(!hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 21_000));
+        assert!(!hello_note_due(&mut notes, "phone", "failed at 192.168.1.1", 21_000));
+        assert!(hello_note_due(&mut notes, "phone", "failed elsewhere", 21_000));
+        assert!(!hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 300_999));
+        assert!(hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 301_000));
+        assert!(hello_note_due(&mut notes, "tablet", "failed at 192.168.1.20", 1_001));
     }
 
     #[test]
