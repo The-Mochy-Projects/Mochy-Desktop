@@ -34,6 +34,10 @@ const PICKED_COVER_QUALITY: u8 = 92;
 // songs download a megabyte at a time because youtube slows down long open ended reads
 const DOWNLOAD_CHUNK: u64 = 1 << 20;
 const DOWNLOAD_TRIES: usize = 3;
+// the longest one piece may take in all
+const PIECE_TIMEOUT: Duration = Duration::from_secs(20);
+// a playing song's connection that sends nothing for this long has hung, and it has to be dropped well before the player's skip timeout or the song is skipped while it could still be saved
+const STREAM_QUIET: Duration = Duration::from_secs(6);
 // how many times a song's link is swapped for a fresh one before giving up on it
 const MAX_REFRESHES: usize = 3;
 // a phone's song comes over in bigger pieces since the wi-fi has no youtube throttle, and a dropped piece is tried this many times while the phone is looked for again
@@ -2511,6 +2515,14 @@ impl Transfer<'_, '_> {
         matches!(self, Self::Stream(buffer) if unwanted(buffer))
     }
 
+    // how long to wait on a silent connection, longer each time in case the network is slow and not stuck, and nobody is listening to a file being saved so that one gets all the time there is
+    fn patience(&self, tries: usize) -> Duration {
+        match self {
+            Self::Stream(_) => (STREAM_QUIET * (tries as u32 + 1)).min(PIECE_TIMEOUT),
+            Self::File(_) => PIECE_TIMEOUT,
+        }
+    }
+
     fn set_total(&mut self, total: u64) {
         match self {
             Self::Stream(buffer) => buffer.set_total(total),
@@ -2542,16 +2554,16 @@ async fn transfer_audio(innertube: &InnerTube, song_id: &str, high_quality: bool
         let http = innertube.play_http();
         let mut fetched = None;
         for attempt in 0..DOWNLOAD_TRIES {
-            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(Duration::from_secs(20));
+            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(PIECE_TIMEOUT);
             for (k, v) in &info.headers {
                 request = request.header(k, v);
             }
-            match request.send().await.and_then(|r| r.error_for_status()) {
-                Ok(r) => {
+            match tokio::time::timeout(target.patience(attempt), request.send()).await.map(|r| r.and_then(|r| r.error_for_status())) {
+                Ok(Ok(r)) => {
                     fetched = Some(r);
                     break;
                 }
-                Err(_) => tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await,
+                _ => tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await,
             }
         }
         let Some(response) = fetched else {
@@ -2569,7 +2581,8 @@ async fn transfer_audio(innertube: &InnerTube, song_id: &str, high_quality: bool
             return Err("Couldn't download this song. Check your connection and try again.".into());
         };
         let before = at;
-        match take_answer(response, target, &mut at, &mut total).await {
+        let patience = target.patience(stalls);
+        match take_answer(response, target, &mut at, &mut total, patience).await {
             Taken::Finished => return Ok(()),
             Taken::Stop => return Err("The audio transfer stopped before it could be saved.".into()),
             Taken::WriteFailed => return Err("Couldn't write the downloaded audio to disk.".into()),
@@ -2597,7 +2610,7 @@ enum Taken {
 }
 
 // pours one ranged answer into the buffer from where the download got to
-async fn take_answer(mut response: reqwest::Response, target: &mut Transfer<'_, '_>, at: &mut u64, total: &mut Option<u64>) -> Taken {
+async fn take_answer(mut response: reqwest::Response, target: &mut Transfer<'_, '_>, at: &mut u64, total: &mut Option<u64>, patience: Duration) -> Taken {
     // the content range header says the whole size, and a plain 200 means the server sent everything at once
     let is_partial = response.status().as_u16() == 206;
     let range = response.headers().get("content-range").and_then(|v| v.to_str().ok())
@@ -2623,8 +2636,8 @@ async fn take_answer(mut response: reqwest::Response, target: &mut Transfer<'_, 
         if target.unwanted() {
             return Taken::Stop;
         }
-        match response.chunk().await {
-            Ok(Some(bytes)) => {
+        match tokio::time::timeout(patience, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
                 let fresh = &bytes[skip.min(bytes.len())..];
                 skip -= skip.min(bytes.len());
                 if matches!(target, Transfer::File(_)) && total.is_some_and(|size| *at + fresh.len() as u64 > size) {
@@ -2635,8 +2648,8 @@ async fn take_answer(mut response: reqwest::Response, target: &mut Transfer<'_, 
                 }
                 *at += fresh.len() as u64;
             }
-            Ok(None) => break,
-            Err(_) => {
+            Ok(Ok(None)) => break,
+            _ => {
                 cut = true;
                 break;
             }
@@ -2668,7 +2681,9 @@ async fn download_from_device(link: Arc<LinkHub>, device_id: String, path: Strin
         };
         let before = at;
         if let Some(response) = response {
-            match take_answer(response, &mut Transfer::Stream(&buffer), &mut at, &mut total).await {
+            let mut target = Transfer::Stream(&buffer);
+            let patience = target.patience(misses);
+            match take_answer(response, &mut target, &mut at, &mut total, patience).await {
                 Taken::Finished => return buffer.finish(true),
                 Taken::Stop | Taken::WriteFailed => return buffer.finish(false),
                 Taken::More => {}
@@ -3148,7 +3163,7 @@ mod tests {
         let mut file = FileTarget::new(std::fs::File::create(pending.audio()).unwrap(), &report);
         let response = reqwest::Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
         let (mut position, mut size) = (0, None);
-        assert!(matches!(take_answer(response, &mut Transfer::File(&mut file), &mut position, &mut size).await, Taken::Finished));
+        assert!(matches!(take_answer(response, &mut Transfer::File(&mut file), &mut position, &mut size, PIECE_TIMEOUT).await, Taken::Finished));
         server.join().unwrap();
         assert_eq!((file.bytes, position, size), (total, total, Some(total)));
         drop(file);
@@ -3185,6 +3200,53 @@ mod tests {
         assert!(reopened.playable(&song).is_none());
         assert!(reopened.lyrics(&song).is_none());
         std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_goes_silent_is_dropped_and_the_song_carries_on_from_the_same_byte() {
+        use std::io::{Read, Write};
+        let song: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8).collect();
+        let (total, half) = (song.len(), song.len() / 2);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/audio", listener.local_addr().unwrap());
+        let served = song.clone();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            let mut open = Vec::new();
+            for end in [half, total] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap().to_lowercase();
+                let from: usize = request.split("range: bytes=").nth(1).and_then(|r| r.split('-').next()).unwrap().parse().unwrap();
+                write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{}/{total}\r\nContent-Length: {}\r\n\r\n", total - 1, total - from).unwrap();
+                socket.write_all(&served[from..end]).unwrap();
+                asked.push(from);
+                // the first connection stays open and says nothing more, which is what a hung one looks like
+                open.push(socket);
+            }
+            asked
+        });
+        let info = StreamInfo {
+            url, proxy_url: String::new(), headers: Default::default(), codec: "AAC".into(), sample_rate: None, bitrate: None, loudness_db: None,
+            expires_at_unix: 0, is_hls: false, approx_duration: None, format_label: String::new(), content_length: None, mime_type: None, patched_init: None,
+        };
+        let buffer = StreamBuffer::new();
+        // a download nobody holds on to stops by itself, so this stands in for the player
+        let player = buffer.clone();
+        let started = std::time::Instant::now();
+        transfer_audio(&InnerTube::new(), "test", false, info, &mut Transfer::Stream(&buffer)).await.unwrap();
+        buffer.finish(true);
+        // the player skips a song after 12 silent seconds unless told otherwise
+        assert!(started.elapsed() < Duration::from_secs(12));
+        assert_eq!(server.join().unwrap(), [0, half]);
+        let mut heard = Vec::new();
+        crate::audio::stream::Reader::new(player).read_to_end(&mut heard).unwrap();
+        assert!(heard == song);
     }
 
     #[test]
