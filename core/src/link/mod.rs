@@ -390,6 +390,18 @@ pub struct LinkHub {
     name_cache: std::sync::RwLock<String>,
 }
 
+// true when this hello failure is new for the device or the last identical one is old enough to print again
+fn hello_note_due(notes: &mut HashMap<String, (String, i64)>, id: &str, line: &str, now: i64) -> bool {
+    const REPEAT_GAP_MS: i64 = 5 * 60_000;
+    if let Some((last, at)) = notes.get(id) {
+        if last == line && now - *at < REPEAT_GAP_MS {
+            return false;
+        }
+    }
+    notes.insert(id.to_string(), (line.to_string(), now));
+    true
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut out = String::new();
     while out.len() < bytes * 2 {
@@ -762,15 +774,10 @@ impl LinkHub {
 
     // the same hello failure while a device stays away is only written every few minutes instead of every heartbeat
     fn hello_note(&self, id: &str, line: String) {
-        const REPEAT_GAP_MS: i64 = 5 * 60_000;
-        let now = now_ms();
         if let Ok(mut notes) = self.hello_notes.lock() {
-            if let Some((last, at)) = notes.get(id) {
-                if *last == line && now - *at < REPEAT_GAP_MS {
-                    return;
-                }
+            if !hello_note_due(&mut notes, id, &line, now_ms()) {
+                return;
             }
-            notes.insert(id.to_string(), (line.clone(), now));
         }
         self.note(line);
     }
@@ -3128,6 +3135,18 @@ mod tests {
         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(192, 168, 1, 20)).map(|(r, _)| r), Some(0));
         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(10, 106, 52, 188)).map(|(r, _)| r), Some(1));
         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(100, 74, 68, 119)).map(|(r, _)| r), Some(3));
+    }
+
+    #[test]
+    fn repeated_hello_failures_are_throttled_per_device() {
+        let mut notes = HashMap::new();
+        assert!(hello_note_due(&mut notes, "phone", "hello failed", 1_000));
+        assert!(!hello_note_due(&mut notes, "phone", "hello failed", 21_000));
+        assert!(hello_note_due(&mut notes, "phone", "hello failed elsewhere", 41_000));
+        assert!(hello_note_due(&mut notes, "phone", "hello failed", 61_000));
+        assert!(!hello_note_due(&mut notes, "phone", "hello failed", 360_999));
+        assert!(hello_note_due(&mut notes, "phone", "hello failed", 361_000));
+        assert!(hello_note_due(&mut notes, "tablet", "hello failed", 361_000));
     }
 
     #[test]
