@@ -369,8 +369,8 @@ pub struct LinkHub {
     skews: std::sync::Mutex<HashMap<String, i64>>,
     // turned away by a device too old to say why, how many times in a row and since when
     strikes: std::sync::Mutex<HashMap<String, (u32, i64)>>,
-    // the last hello failure written per device and when, so an away phone doesn't fill the log every heartbeat
-    hello_notes: std::sync::Mutex<HashMap<String, (String, i64)>>,
+    // when each hello failure line was last written, so an away phone doesn't fill the log every heartbeat
+    hello_notes: std::sync::Mutex<HashMap<(String, String), i64>>,
     // the device's library sum at its last good sync, to tell whether there's anything new to pull
     synced_lib: RwLock<HashMap<String, String>>,
     // last playlists fingerprint pushed to each paired device so cover/name edits sync promptly over LAN
@@ -390,15 +390,16 @@ pub struct LinkHub {
     name_cache: std::sync::RwLock<String>,
 }
 
-// true when this hello failure is new for the device or the last identical one is old enough to print again
-fn hello_note_due(notes: &mut HashMap<String, (String, i64)>, id: &str, line: &str, now: i64) -> bool {
+// true when this hello failure line is new for the device or its last identical one is old enough to print again
+fn hello_note_due(notes: &mut HashMap<(String, String), i64>, id: &str, line: &str, now: i64) -> bool {
     const REPEAT_GAP_MS: i64 = 5 * 60_000;
-    if let Some((last, at)) = notes.get(id) {
-        if last == line && now - *at < REPEAT_GAP_MS {
+    let key = (id.to_string(), line.to_string());
+    if let Some(at) = notes.get(&key) {
+        if now - *at < REPEAT_GAP_MS {
             return false;
         }
     }
-    notes.insert(id.to_string(), (line.to_string(), now));
+    notes.insert(key, now);
     true
 }
 
@@ -2057,7 +2058,7 @@ impl LinkHub {
                             strikes.remove(id);
                         }
                         if let Ok(mut notes) = self.hello_notes.lock() {
-                            notes.remove(id);
+                            notes.retain(|(device, _), _| device != id);
                         }
                         let hello: Value = r.json().await.unwrap_or(Value::Null);
                         self.mark_live(id, &host, port, Some(&hello)).await;
@@ -3138,15 +3139,17 @@ mod tests {
     }
 
     #[test]
-    fn repeated_hello_failures_are_throttled_per_device() {
+    fn repeated_hello_failures_are_throttled_per_device_and_line() {
         let mut notes = HashMap::new();
-        assert!(hello_note_due(&mut notes, "phone", "hello failed", 1_000));
-        assert!(!hello_note_due(&mut notes, "phone", "hello failed", 21_000));
-        assert!(hello_note_due(&mut notes, "phone", "hello failed elsewhere", 41_000));
-        assert!(hello_note_due(&mut notes, "phone", "hello failed", 61_000));
-        assert!(!hello_note_due(&mut notes, "phone", "hello failed", 360_999));
-        assert!(hello_note_due(&mut notes, "phone", "hello failed", 361_000));
-        assert!(hello_note_due(&mut notes, "tablet", "hello failed", 361_000));
+        // the same heartbeat tries every address of the device, so each address is throttled on its own
+        assert!(hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 1_000));
+        assert!(hello_note_due(&mut notes, "phone", "failed at 192.168.1.1", 1_000));
+        assert!(!hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 21_000));
+        assert!(!hello_note_due(&mut notes, "phone", "failed at 192.168.1.1", 21_000));
+        assert!(hello_note_due(&mut notes, "phone", "failed elsewhere", 21_000));
+        assert!(!hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 300_999));
+        assert!(hello_note_due(&mut notes, "phone", "failed at 192.168.1.20", 301_000));
+        assert!(hello_note_due(&mut notes, "tablet", "failed at 192.168.1.20", 1_001));
     }
 
     #[test]
