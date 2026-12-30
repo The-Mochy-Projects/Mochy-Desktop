@@ -369,6 +369,8 @@ pub struct LinkHub {
     skews: std::sync::Mutex<HashMap<String, i64>>,
     // turned away by a device too old to say why, how many times in a row and since when
     strikes: std::sync::Mutex<HashMap<String, (u32, i64)>>,
+    // the last hello failure written per device and when, so an away phone doesn't fill the log every heartbeat
+    hello_notes: std::sync::Mutex<HashMap<String, (String, i64)>>,
     // the device's library sum at its last good sync, to tell whether there's anything new to pull
     synced_lib: RwLock<HashMap<String, String>>,
     // last playlists fingerprint pushed to each paired device so cover/name edits sync promptly over LAN
@@ -718,6 +720,7 @@ impl LinkHub {
             skews: std::sync::Mutex::new(HashMap::new()),
             returned: Mutex::new(HashSet::new()),
             strikes: std::sync::Mutex::new(HashMap::new()),
+            hello_notes: std::sync::Mutex::new(HashMap::new()),
             synced_lib: RwLock::new(HashMap::new()),
             pushed_lists: RwLock::new(HashMap::new()),
             synced_rev: RwLock::new(HashMap::new()),
@@ -755,6 +758,21 @@ impl LinkHub {
     // a line for the app's log file; eprintln goes nowhere in a windows gui build
     fn note(&self, line: impl Into<String>) {
         self.emit("link://log", Value::String(format!("[link] {}", line.into())));
+    }
+
+    // the same hello failure while a device stays away is only written every few minutes instead of every heartbeat
+    fn hello_note(&self, id: &str, line: String) {
+        const REPEAT_GAP_MS: i64 = 5 * 60_000;
+        let now = now_ms();
+        if let Ok(mut notes) = self.hello_notes.lock() {
+            if let Some((last, at)) = notes.get(id) {
+                if *last == line && now - *at < REPEAT_GAP_MS {
+                    return;
+                }
+            }
+            notes.insert(id.to_string(), (line.clone(), now));
+        }
+        self.note(line);
     }
 
     // brings the link up, the server, the wi-fi watch, the hello loop and the remote's poll, and its events go to emit
@@ -2031,6 +2049,9 @@ impl LinkHub {
                         if let Ok(mut strikes) = self.strikes.lock() {
                             strikes.remove(id);
                         }
+                        if let Ok(mut notes) = self.hello_notes.lock() {
+                            notes.remove(id);
+                        }
                         let hello: Value = r.json().await.unwrap_or(Value::Null);
                         self.mark_live(id, &host, port, Some(&hello)).await;
                         return Some(hello);
@@ -2045,11 +2066,11 @@ impl LinkHub {
                         Turned::Elsewhere => break,
                     },
                     Ok(r) => {
-                        self.note(format!("hello to {} at {host}:{port} answered {}", device.name, r.status()));
+                        self.hello_note(id, format!("hello to {} at {host}:{port} answered {}", device.name, r.status()));
                         break;
                     }
                     Err(e) => {
-                        self.note(format!("hello to {} at {host}:{port} failed: {e}", device.name));
+                        self.hello_note(id, format!("hello to {} at {host}:{port} failed: {e}", device.name));
                         break;
                     }
                 }
