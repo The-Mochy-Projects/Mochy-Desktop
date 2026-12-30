@@ -835,11 +835,7 @@ impl Shell {
                 self.push_player_mirror(true);
                 self.toast("Sleep timer paused playback.".into());
             } else if self.repeat == REPEAT_ONE {
-                // Restart the current song by re-streaming it (seek doesn't work on all streams)
-                if let Some(song) = self.current.clone() {
-                    self.play.want_now = Some(song.id.clone());
-                    self.backend.stream(&song, high_quality_stream(&self.settings), false);
-                }
+                self.player.replay();
             } else if self.repeat == REPEAT_ALL {
                 if let Some(index) = repeat_queue_index(self.index, self.queue.len()) {
                     self.play_index(index);

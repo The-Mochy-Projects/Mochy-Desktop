@@ -241,6 +241,13 @@ impl Player {
         }
     }
 
+    // plays the current song again from its top with the bytes already here, opening it anew since the decoder lets go of a song that ended and not every format can seek back
+    pub fn replay(&mut self) {
+        if let Some(song) = self.current.take() {
+            self.start(song, 0.0);
+        }
+    }
+
     fn start(&mut self, song: Song, position: f64) {
         let waiting = self.stalled.take();
         if let Err(e) = self.ensure_output() {
@@ -426,15 +433,20 @@ impl Player {
         self.current.is_some() && !self.paused() && !self.has_played_samples() && self.error().is_none()
     }
 
-    pub fn has_played_samples(&self) -> bool {
+    // the decoder has opened the last song it was handed
+    fn loaded(&self) -> bool {
         self.shared.loaded_generation.load(Ordering::Acquire) == self.shared.load_generation.load(Ordering::Acquire)
+    }
+
+    pub fn has_played_samples(&self) -> bool {
+        self.loaded()
             && !self.shared.flush.load(Ordering::Acquire)
             && self.shared.played.load(Ordering::Acquire) > 0
     }
 
-    // true once, when the song has played to its end
+    // true when the song has played to its end, the speaker goes on saying so until another one opens, so it only counts for a song that's loaded or every pass would skip one more
     pub fn take_ended(&self) -> bool {
-        self.shared.ended.swap(false, Ordering::AcqRel)
+        self.shared.ended.swap(false, Ordering::AcqRel) && self.current.is_some() && self.loaded()
     }
 
     pub fn error(&self) -> Option<String> {
@@ -578,4 +590,28 @@ impl Player {
 // loudness evening, louder songs come down and quiet ones up a little, within limits
 fn evening(loudness_db: Option<f64>) -> f32 {
     loudness_db.map_or(1.0, |db| 10f32.powf(-db as f32 / 20.0).clamp(0.18, 1.4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_loaded_song_can_end() {
+        let mut player = Player::new();
+        // the speaker says a song ended on every pass until the next one opens
+        let ended = |player: &Player| {
+            player.shared.ended.store(true, Ordering::Release);
+            player.take_ended()
+        };
+        assert!(!ended(&player));
+        player.current = Some(Song { source: StreamBuffer::new(), duration: 200.0, gain: 1.0 });
+        assert!(ended(&player));
+        player.shared.load_generation.store(1, Ordering::Release);
+        assert!(!ended(&player));
+        player.shared.loaded_generation.store(1, Ordering::Release);
+        assert!(ended(&player));
+        player.stop();
+        assert!(!ended(&player));
+    }
 }
