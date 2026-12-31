@@ -575,7 +575,8 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                         .scale(info_press)
                         .child_opt(super::module_theme::title_effect(shell, ui))
                         .child(text(title, bold(title_size, *TEXT).tracking(-0.045).lines(1)).min_w(0.0))
-                        .child(text(from, font(14.0, Color::WHITE.with_alpha(0.65)).lines(1)).min_w(0.0).margin(0.0, 0.0, title_size * 0.14, 0.0)),
+                        // the album and artists give way first, so the title only gets cut when it can't fit on its own
+                        .child(text(from, font(14.0, Color::WHITE.with_alpha(0.65)).lines(1)).min_w(0.0).shrink(1000.0).margin(0.0, 0.0, title_size * 0.14, 0.0)),
                 )
                 .child(line.margin(14.0, 0.0, 0.0, 0.0))
                 .child(times.margin(4.0, 0.0, 0.0, 0.0)),
