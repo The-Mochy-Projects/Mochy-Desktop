@@ -1438,6 +1438,7 @@ fn run_yt_video(
     let mut whole: Vec<u8> = Vec::new();
     let mut hidden_since: Option<Instant> = None;
     let mut ahead = SegmentPrefetch::default();
+    let mut warmed = false;
 
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
@@ -1492,7 +1493,11 @@ fn run_yt_video(
             continue;
         };
         last_seg = Some(seg_idx);
-        ahead.fill(&rt, http, &stream, &segments, seg_idx);
+        // only one segment ahead until the first one has played, so the song's own audio isn't
+        // waiting behind video downloads when it starts
+        let depth = if warmed { PREFETCH_SEGMENTS } else { 1 };
+        ahead.fill(&rt, http, &stream, &segments, seg_idx, depth);
+        warmed = true;
         let samples = parse_fragment_samples(&frag_bytes, &init);
         if samples.is_empty() {
             continue;
@@ -1646,12 +1651,12 @@ impl SegmentPrefetch {
         }
     }
 
-    // starts downloads for the segments after current until PREFETCH_SEGMENTS are queued
+    // starts downloads for the segments after current until depth of them are queued
     // or they would hold more than PREFETCH_MAX_BYTES
-    fn fill(&mut self, rt: &tokio::runtime::Runtime, http: &'static reqwest::Client, stream: &Arc<VideoStreamInfo>, segments: &[SidxSegment], current: usize) {
+    fn fill(&mut self, rt: &tokio::runtime::Runtime, http: &'static reqwest::Client, stream: &Arc<VideoStreamInfo>, segments: &[SidxSegment], current: usize, depth: usize) {
         let queued: Vec<usize> = self.queue.iter().map(|(idx, _)| *idx).collect();
         let sizes: Vec<u64> = segments.iter().map(|s| s.byte_end.saturating_sub(s.byte_start) + 1).collect();
-        for idx in segments_to_prefetch(&queued, current, PREFETCH_SEGMENTS, &sizes, PREFETCH_MAX_BYTES) {
+        for idx in segments_to_prefetch(&queued, current, depth, &sizes, PREFETCH_MAX_BYTES) {
             let seg = segments[idx];
             let stream = stream.clone();
             let handle = rt.spawn(async move { fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end).await });
