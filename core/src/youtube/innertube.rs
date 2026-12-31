@@ -1378,8 +1378,12 @@ impl InnerTube {
                 return false;
             }
             let cand_artists: Vec<String> = cand.artists.iter().flat_map(|a| split_artists(&a.name)).collect();
+            // a channel can go by the latin name while the song carries the korean one (CHUU vs 츄), and the
+            // video title then usually has both, so a whole word of the title naming the artist counts too
+            let title_words = format!(" {} ", title_words(&cand.title));
             want_artists.iter().any(|wa| {
                 cand_artists.iter().any(|ca| ca.contains(wa.as_str()) || wa.contains(ca.as_str()))
+                    || title_words.contains(&format!(" {wa} "))
             })
         };
         let omv = found
@@ -1880,6 +1884,17 @@ pub(super) fn fold_match(raw: &str) -> String {
         .join(" ")
 }
 
+// every word of a title, brackets included, so "[MV] CHUU(츄) _ Christmas Tree" gives "mv chuu 츄 christmas tree"
+fn title_words(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn split_artists(raw: &str) -> Vec<String> {
     let lower = raw
         .to_lowercase()
@@ -1901,6 +1916,13 @@ pub(super) fn split_artists(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_words_keep_what_brackets_hold() {
+        assert_eq!(title_words("[MV] CHUU(츄) _ Christmas Tree"), "mv chuu 츄 christmas tree");
+        assert!(format!(" {} ", title_words("[MV] CHUU(츄) _ Christmas Tree")).contains(" 츄 "));
+        assert!(!format!(" {} ", title_words("Jingle Bells | Christmas Songs")).contains(" v "));
+    }
 
     // a real song's link before and after playback starts fresh, the second asked anew and served over the new connections
     #[tokio::test]
