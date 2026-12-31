@@ -805,7 +805,7 @@ impl Running {
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("Couldn't open the window ({e})."))?);
         #[cfg(target_os = "macos")]
         style_macos_window(&window);
-        let (gpu, surface) = gfx::Gpu::open_window(window.clone(), gpu_prefs, Arc::new(diag::log))?;
+        let (gpu, surface) = gfx::Gpu::open_window(window.clone(), event_loop.owned_display_handle(), gpu_prefs, Arc::new(diag::log))?;
 
         let config = surface_config(&surface, &gpu, surface_size(&window))?;
         configure_surface(&surface, &gpu.device, &config);
@@ -1320,33 +1320,17 @@ impl Running {
     fn show_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
         #[cfg(not(target_os = "linux"))]
         let _ = (event_loop, token);
-        if let Some(window) = self.window.clone() {
-            #[cfg(windows)]
-            {
-                window.set_visible(true);
-                window.set_minimized(false);
-                window.focus_window();
-                self.shown();
-                return;
-            }
+        if let Some(window) = &self.window {
+            // a stalled frame can just mean the compositor has stopped drawing a covered or minimised window
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
             #[cfg(target_os = "linux")]
-            {
-            let wayland = is_wayland(&window);
-            // a minimised wayland window can't take focus, but a new one carrying the tray's activation token can
-            if !(wayland && self.frame_stalled && token.is_some()) {
-                window.set_visible(true);
-                window.set_minimized(false);
-                window.focus_window();
-                if wayland {
-                    window.request_user_attention(Some(winit::window::UserAttentionType::Critical));
-                }
-                self.shown();
-                return;
+            if is_wayland(window) {
+                window.request_user_attention(Some(winit::window::UserAttentionType::Critical));
             }
-            self.remember_window(&window);
-            self.surface = None;
-            self.window = None;
-            }
+            self.shown();
+            return;
         }
         #[cfg(target_os = "linux")]
         {

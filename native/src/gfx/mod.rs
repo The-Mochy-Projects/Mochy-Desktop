@@ -164,15 +164,21 @@ fn device_for(adapter: &wgpu::Adapter, on_error: Arc<dyn Fn(String) + Send + Syn
 
 impl Gpu {
     // opens a window surface and gpu together, falling through backends cleanly when a driver or virtual display adapter refuses
-    pub fn open_window<W>(window: W, prefs: &GpuPrefs, log: Arc<dyn Fn(&str) + Send + Sync>) -> Result<(Self, wgpu::Surface<'static>), String>
+    pub fn open_window<W>(
+        window: W,
+        display: winit::event_loop::OwnedDisplayHandle,
+        prefs: &GpuPrefs,
+        log: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> Result<(Self, wgpu::Surface<'static>), String>
     where
-        W: Into<wgpu::SurfaceTarget<'static>> + winit::raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+        W: Into<wgpu::SurfaceTarget<'static>> + Clone,
     {
         let requested = prefs.backends.or_else(|| wgpu::Backends::from_env().filter(|b| !b.is_empty()));
         let attempts = gpu_attempts(cfg!(target_os = "windows"), requested, wgpu::PowerPreference::from_env(), prefs.software);
         let mut last_err = String::from("No compatible graphics adapter found.");
         for attempt in attempts {
-            let instance = instance_with_display(attempt.backends, window.clone());
+            // the instance outlives the surface, so holding the window here would keep the first tray window alive
+            let instance = instance_with_display(attempt.backends, display.clone());
             let surface = match instance.create_surface(window.clone()) {
                 Ok(s) => s,
                 Err(e) => {

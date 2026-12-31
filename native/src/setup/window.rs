@@ -208,7 +208,7 @@ fn wait_until_open(_child: &std::process::Child) {
 impl Running {
     fn open(event_loop: &ActiveEventLoop, gpu_prefs: &GpuPrefs, wake: Arc<dyn Fn() + Send + Sync>, start: Start) -> Result<Self, String> {
         let window = open_window(event_loop, start)?;
-        let (gpu, surface) = Gpu::open_window(window.clone(), gpu_prefs, Arc::new(diag::log))?;
+        let (gpu, surface) = Gpu::open_window(window.clone(), event_loop.owned_display_handle(), gpu_prefs, Arc::new(diag::log))?;
         let config = surface_config(&surface, &gpu, window.inner_size())?;
         configure_surface(&surface, &gpu.device, &config);
         let text = TextSystem::new_fast(wake.clone());
