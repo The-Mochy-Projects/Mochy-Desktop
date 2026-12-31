@@ -1620,8 +1620,12 @@ fn run_yt_video(
     }
 }
 
-// how many segments past the one being decoded are downloaded ahead of time
-const PREFETCH_SEGMENTS: usize = 1;
+// how many segments past the one being decoded are downloaded ahead of time, so a slow
+// stretch of network is covered by what is already buffered
+const PREFETCH_SEGMENTS: usize = 3;
+// the most bytes the segments buffered ahead may hold together, so a high-bitrate video
+// can't take a lot of ram
+const PREFETCH_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 // segment downloads already started for the segments right after the one being decoded
 #[derive(Default)]
@@ -1643,9 +1647,11 @@ impl SegmentPrefetch {
     }
 
     // starts downloads for the segments after current until PREFETCH_SEGMENTS are queued
+    // or they would hold more than PREFETCH_MAX_BYTES
     fn fill(&mut self, rt: &tokio::runtime::Runtime, http: &'static reqwest::Client, stream: &Arc<VideoStreamInfo>, segments: &[SidxSegment], current: usize) {
         let queued: Vec<usize> = self.queue.iter().map(|(idx, _)| *idx).collect();
-        for idx in segments_to_prefetch(&queued, current, PREFETCH_SEGMENTS, segments.len()) {
+        let sizes: Vec<u64> = segments.iter().map(|s| s.byte_end.saturating_sub(s.byte_start) + 1).collect();
+        for idx in segments_to_prefetch(&queued, current, PREFETCH_SEGMENTS, &sizes, PREFETCH_MAX_BYTES) {
             let seg = segments[idx];
             let stream = stream.clone();
             let handle = rt.spawn(async move { fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end).await });
@@ -1666,11 +1672,22 @@ impl Drop for SegmentPrefetch {
     }
 }
 
-// the segment indices to start downloading so the ones after current are queued in order, up to depth of them
-fn segments_to_prefetch(queued: &[usize], current: usize, depth: usize, total: usize) -> Vec<usize> {
+// the segment indices to start downloading so the ones after current are queued in order,
+// up to depth of them and max_bytes of their sizes together, always allowing one
+fn segments_to_prefetch(queued: &[usize], current: usize, depth: usize, sizes: &[u64], max_bytes: u64) -> Vec<usize> {
     let first = queued.last().map_or(current + 1, |last| last + 1).max(current + 1);
-    let room = depth.saturating_sub(queued.len());
-    (first..total).take(room).collect()
+    let mut held: u64 = queued.iter().filter_map(|&i| sizes.get(i)).sum();
+    let mut count = queued.len();
+    let mut out = Vec::new();
+    for idx in first..sizes.len() {
+        if count >= depth || (count > 0 && held + sizes[idx] > max_bytes) {
+            break;
+        }
+        held += sizes[idx];
+        count += 1;
+        out.push(idx);
+    }
+    out
 }
 
 fn find_segment(segments: &[SidxSegment], secs: f64) -> usize {
@@ -1701,12 +1718,21 @@ mod tests {
 
     #[test]
     fn prefetches_the_segments_right_after_the_current_one() {
-        assert_eq!(segments_to_prefetch(&[], 3, 1, 10), vec![4]);
-        assert_eq!(segments_to_prefetch(&[4], 3, 1, 10), Vec::<usize>::new());
-        assert_eq!(segments_to_prefetch(&[], 3, 3, 10), vec![4, 5, 6]);
-        assert_eq!(segments_to_prefetch(&[5], 4, 3, 10), vec![6, 7]);
-        assert_eq!(segments_to_prefetch(&[], 8, 3, 10), vec![9]);
-        assert_eq!(segments_to_prefetch(&[], 9, 3, 10), Vec::<usize>::new());
+        let sizes = [100u64; 10];
+        assert_eq!(segments_to_prefetch(&[], 3, 1, &sizes, u64::MAX), vec![4]);
+        assert_eq!(segments_to_prefetch(&[4], 3, 1, &sizes, u64::MAX), Vec::<usize>::new());
+        assert_eq!(segments_to_prefetch(&[], 3, 3, &sizes, u64::MAX), vec![4, 5, 6]);
+        assert_eq!(segments_to_prefetch(&[5], 4, 3, &sizes, u64::MAX), vec![6, 7]);
+        assert_eq!(segments_to_prefetch(&[], 8, 3, &sizes, u64::MAX), vec![9]);
+        assert_eq!(segments_to_prefetch(&[], 9, 3, &sizes, u64::MAX), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn prefetch_stops_at_the_byte_budget_but_always_takes_one() {
+        let sizes = [100u64, 400, 400, 400, 900];
+        assert_eq!(segments_to_prefetch(&[], 0, 3, &sizes, 1000), vec![1, 2]);
+        assert_eq!(segments_to_prefetch(&[1, 2], 1, 3, &sizes, 1000), Vec::<usize>::new());
+        assert_eq!(segments_to_prefetch(&[], 3, 3, &sizes, 500), vec![4]);
     }
 
     const MASTER: &str = "https://mvod.itunes.apple.com/itunes-assets/x/P123.m3u8";
