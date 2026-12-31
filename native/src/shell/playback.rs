@@ -810,6 +810,10 @@ impl Shell {
             }
             self.toast("Sleep timer finished. Playback paused.".into());
         }
+        if let Some(song) = self.play_at.take_due() {
+            self.toast(format!("Playing {}, as set.", song.title));
+            self.pick(song);
+        }
         // the steered phone plays and scrobbles for itself, and nothing here is playing meanwhile
         if self.steer.is_some() {
             return;

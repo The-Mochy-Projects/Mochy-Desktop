@@ -60,6 +60,7 @@ mod player_flight;
 mod sheet;
 mod sleep_timer;
 mod soft_cover;
+mod play_at;
 mod song_details;
 mod steer;
 mod rail;
@@ -194,6 +195,7 @@ pub struct Shell {
     pub song_about: song_details::SongAboutCache,
     // countdown state for the sleep timer inside the shared menu
     pub sleep_timer: sleep_timer::SleepTimer,
+    pub(crate) play_at: play_at::PlayAt,
     pub(crate) play_from: play_from::PlayFrom,
     play_on: play_on::PlayOnUi,
     // container and provider metadata for the playing audio stream and the prefetched next one
@@ -407,6 +409,7 @@ impl Shell {
             sheet: sheet::SheetState::default(),
             song_about: song_details::SongAboutCache::default(),
             sleep_timer: sleep_timer::SleepTimer::default(),
+            play_at: play_at::PlayAt::default(),
             play_from: play_from::PlayFrom::default(),
             play_on: play_on::PlayOnUi::default(),
             stream_meta: None,
@@ -1140,7 +1143,7 @@ impl Shell {
         let save = self.settings_ui.save_at.map(|at| Duration::from_secs_f32((at - time).max(0.0)));
         if self.restricted {
             // while unfocused with background restriction on, skip decorative animations and tick slowly only when playing
-            if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() {
+            if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() || self.play_at.has_pending() {
                 return Some(save.unwrap_or(Duration::MAX).min(Duration::from_secs(1)));
             }
             return save;
@@ -1169,6 +1172,9 @@ impl Shell {
                 None => d,
             });
         };
+        if let Some(left) = self.play_at.next_in() {
+            push(left.min(Duration::from_secs(1)));
+        }
         if self.full_open {
             if (!efficient || self.playing()) && self.theme.has_animation() && settings_prefs::animations_enabled(&self.settings) {
                 push(Duration::from_millis(if efficient { 50 } else { 33 }));
