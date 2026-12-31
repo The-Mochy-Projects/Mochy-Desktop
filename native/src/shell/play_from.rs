@@ -1,6 +1,6 @@
 // the switch provider page in the song menu, every source that can play the song, and the one you pick takes over from the same second
 
-use super::settings_prefs::high_quality_stream;
+use super::settings_prefs::stream_wish;
 use super::sheet::head;
 use super::{module_options, module_parts, Shell};
 use crate::backend::{Playable, StreamMeta};
@@ -17,7 +17,7 @@ const CHIP_H: f32 = 36.0;
 const LEAD: f64 = 0.04;
 // the page stays a moment after the switch, so the new source is seen lighting up
 const CLOSE_AFTER: f32 = 0.7;
-const YOUTUBE_QUALITIES: [(&str, &str); 3] = [("auto", "Auto"), ("high", "High"), ("low", "Low")];
+const YOUTUBE_QUALITIES: [(&str, &str); 2] = [("high", "Best"), ("low", "Light")];
 
 #[derive(Default)]
 enum State {
@@ -59,7 +59,7 @@ impl Shell {
         let Some(song) = self.current.clone() else { return };
         self.play_from.drop_waiting();
         self.play_from.state = State::Asking { song: song.id.clone(), place: module.id.clone() };
-        self.backend.play_from(song, module.clone(), high_quality_stream(&self.settings));
+        self.backend.play_from(song, module.clone(), stream_wish(&self.settings));
     }
 
     pub(crate) fn accept_play_from(&mut self, song_id: String, from: String, result: Result<Playable, String>) {
@@ -184,7 +184,7 @@ fn quality_setting(module: &Module) -> Option<&Setting> {
 
 fn qualities(shell: &Shell, module: &Module) -> Vec<Quality> {
     if module.id == YOUTUBE_MUSIC {
-        let now = shell.settings.audio_quality.as_str();
+        let now = if shell.settings.audio_quality == "low" { "low" } else { "high" };
         return YOUTUBE_QUALITIES.iter().map(|(value, label)| Quality { value: value.to_string(), label: crate::i18n::tr_str(label).into(), is_picked: *value == now }).collect();
     }
     let Some(setting) = quality_setting(module) else { return Vec::new() };

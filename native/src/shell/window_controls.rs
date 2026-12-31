@@ -27,9 +27,9 @@ pub enum WindowRequest {
     // quits even when closing only hides to the tray, for the tray's quit, profile switches and updates
     Quit,
     // the tray icon shows or hides the window
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Show,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Hide,
 }
 

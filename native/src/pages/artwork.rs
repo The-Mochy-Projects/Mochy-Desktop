@@ -3,12 +3,104 @@
 // the pages pick these up as they're ported, so some sit unused for now
 #![allow(dead_code)]
 
+use super::drawn_cover::{self, CoverStyle, Drawn};
 use super::Covers;
-use crate::gfx::{Color, Fill, Rect};
-use crate::theme::{bold, SURFACE};
-use crate::ui::{col, div, icon, image, paint, text_raw, El, Painter};
+use crate::gfx::{Color, Fill, ImageId, Rect, Scene};
+use crate::theme::SURFACE;
+use crate::ui::{div, icon, image, paint, El, Painter};
 use mochy_core::library::PlaylistSummary;
 use mochy_core::youtube::models::{SongItem, YTItem};
+
+// how much of an edge to edge cover stays untouched across and down before it starts to melt
+pub(crate) const PAGE_EDGE: (f32, f32) = (0.80, 0.82);
+pub(crate) const PLAYER_EDGE: (f32, f32) = (0.84, 0.83);
+// the blurred copy eases in over this much of the cover before the melt, hidden under the sharp one, so nothing behind ever shows through as a line
+const SOFT_LEAD: f32 = 0.08;
+
+// the whole picture, for a soft copy cut the same way as its cover
+pub(crate) const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+// an edge to edge cover, always square even when its column is taller, with only its right and lower edges melting away
+pub(crate) struct CoverColumn {
+    pub square: Rect,
+    column: Rect,
+    edge: (f32, f32),
+}
+
+impl CoverColumn {
+    pub fn new(column: Rect, edge: (f32, f32)) -> Self {
+        let side = column.w.min(column.h * 0.78);
+        Self { square: Rect::new(column.x, column.y, side, side), column, edge }
+    }
+
+    // the same column with its cover somewhere else, on its way in, its edges melting only as far as melt says
+    pub fn on_the_way(&self, square: Rect, melt: f32) -> Self {
+        let edge = |rest: f32| 1.0 - (1.0 - rest) * melt.max(0.004);
+        Self { square, column: self.column, edge: (edge(self.edge.0), edge(self.edge.1)) }
+    }
+
+    pub fn fade_x(&self) -> f32 {
+        self.square.x + self.square.w * self.edge.0
+    }
+
+    fn fade_y(&self) -> f32 {
+        self.square.y + self.square.h * self.edge.1
+    }
+
+    pub fn sharp(&self, scene: &mut Scene, image: ImageId, alpha: f32) {
+        let r = self.square;
+        let right = ((r.right(), r.y), (self.fade_x(), r.y));
+        let bottom = ((r.x, r.bottom()), (r.x, self.fade_y()));
+        scene.image_ramped(image, r, alpha, [Some(right), Some(bottom)]);
+    }
+
+    // the space under the square, and how much of the cover's height it mirrors so the reflection never looks squashed
+    pub fn foot(&self) -> (Rect, f32) {
+        let r = self.square;
+        let h = (self.column.bottom() - r.bottom()).max(0.0);
+        (Rect::new(r.x, r.bottom(), r.w, h), (h / r.h.max(1.0)).min(1.0))
+    }
+
+    // the blurred copy under the melting edges and mirrored in the foot, where cut is the part of it the cover shows and melts lets its right side fade out too
+    pub fn soft(&self, scene: &mut Scene, image: ImageId, cut: [f32; 4], alpha: f32, melts: bool) {
+        let r = self.square;
+        let [u0, v0, u1, v1] = cut;
+        let (from_x, from_y) = (r.x + r.w * (self.edge.0 - SOFT_LEAD), r.y + r.h * (self.edge.1 - SOFT_LEAD));
+        let (whole_x, whole_y) = (self.fade_x(), self.fade_y());
+        let right = melts.then_some(((r.right(), r.y), (whole_x + (r.right() - whole_x) * 0.4, r.y)));
+        let across = ((from_x, r.y), (whole_x, r.y));
+        let down = ((r.x, from_y), (r.x, whole_y));
+        // the part of the cover from one corner to another, with the same part of the picture
+        let part = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let (u, v) = (|x: f32| u0 + (u1 - u0) * (x - r.x) / r.w.max(1.0), |y: f32| v0 + (v1 - v0) * (y - r.y) / r.h.max(1.0));
+            (Rect::new(x0, y0, x1 - x0, y1 - y0), [u(x0), v(y0), u(x1), v(y1)])
+        };
+        // none of these overlap, or a copy that's still fading in would show a darker patch where two of them meet
+        let (side, side_uv) = part(from_x, r.y, r.right(), from_y);
+        let (lower, lower_uv) = part(r.x, from_y, whole_x, r.bottom());
+        let (corner, corner_uv) = part(whole_x, from_y, r.right(), r.bottom());
+        let (foot, share) = self.foot();
+        scene.image_uv_ramped(image, side, side_uv, alpha, [right, Some(across)]);
+        scene.image_uv_joined(image, lower, lower_uv, alpha, [across, down]);
+        scene.image_uv_ramped(image, corner, corner_uv, alpha, [right, None]);
+        scene.image_uv_ramped(image, foot, [u0, v1, u1, v1 - (v1 - v0) * share], alpha, [right, None]);
+    }
+
+    // a feathered shadow that keeps the controls readable without a line where it starts
+    pub fn shade(&self, scene: &mut Scene, alpha: f32) {
+        let c = self.column;
+        let height = (c.bottom() - self.fade_y()).max(c.h * 0.46);
+        let width = c.w * 1.18;
+        let foot = Rect::new(c.x, c.bottom() - height, width, height);
+        scene.fill(foot, 0.0, Fill::Radial {
+            center: (c.x + c.w * 0.32, c.bottom()),
+            radius: (width - c.w * 0.32, height),
+            inner: Color::BLACK.with_alpha(alpha),
+            outer: Color::TRANSPARENT,
+            eased: true,
+        });
+    }
+}
 
 // a playlist's grid takes its first four songs, like the phone's preview of positions 0 to 3
 const QUARTERS: usize = 4;
@@ -28,9 +120,6 @@ const LIKED_DEFAULT: [u32; QUARTERS] = [0x6e3f73, 0x9b6a80, 0x8c3b3e, 0x6b7438];
 
 // where each liked colour glows from, just inside its corner so the four run into each other
 const LIKED_ANCHORS: [(f32, f32); QUARTERS] = [(0.1, 0.08), (0.94, 0.14), (0.06, 0.9), (0.92, 0.94)];
-
-// a drawn cover's title is near black on the light gradients and white on the dark backdrop
-const INK_DARK: Color = Color::hex(0x0b0b0c);
 
 // the playlist page's collapsed bar, a 17 rounded pill with a 9 rounded little cover, unless it's the capsule
 const PILL_RADIUS: f32 = 17.0;
@@ -54,44 +143,17 @@ impl Shape {
     }
 }
 
-// the four covers the phone draws for a playlist from its title and its top song's colours (PlaylistCoverStyle)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoverStyle {
-    GradientTop,
-    GradientBottom,
-    Bloom,
-    Backdrop,
-}
-
-impl CoverStyle {
-    pub const ALL: [CoverStyle; 4] = [CoverStyle::GradientTop, CoverStyle::GradientBottom, CoverStyle::Bloom, CoverStyle::Backdrop];
-
-    // the phone's short keys, so a choice saved by either app reads the same in the other
-    pub fn key(self) -> &'static str {
-        match self {
-            CoverStyle::GradientTop => "gt",
-            CoverStyle::GradientBottom => "gb",
-            CoverStyle::Bloom => "bl",
-            CoverStyle::Backdrop => "bd",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.key() == key)
-    }
-}
-
 // what someone chose for a playlist of their own, a drawn style or a picture they picked
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoverChoice {
-    Generated(CoverStyle),
+    Generated(Drawn),
     Picked(String),
 }
 
 // a new playlist starts on the top gradient, like the phone's create sheet
 impl Default for CoverChoice {
     fn default() -> Self {
-        CoverChoice::Generated(CoverStyle::GradientTop)
+        CoverChoice::Generated(CoverStyle::GradientTop.into())
     }
 }
 
@@ -105,7 +167,7 @@ pub enum Art<'s> {
     // two to four song covers in a two by two grid, for a playlist of your own with nothing chosen
     Mosaic([Option<&'s str>; QUARTERS]),
     // drawn from the title and the top song's colours rather than stored as a picture
-    Generated { style: CoverStyle, title: &'s str, seed: &'s str, artwork: Option<&'s str> },
+    Generated { drawn: Drawn, title: &'s str, seed: &'s str, artwork: Option<&'s str> },
     // liked songs, the colours of the last four liked covers blended corner to corner under a heart
     Liked([Option<&'s str>; QUARTERS]),
     // nothing to show, so the surface colour and a music note
@@ -192,7 +254,7 @@ pub fn playlist_art<'s>(choice: Option<&'s CoverChoice>, title: &'s str, id: &'s
     let mut found = covers.iter().map(String::as_str).filter(|c| !c.is_empty());
     match choice {
         Some(CoverChoice::Picked(path)) => Art::Custom(path),
-        Some(CoverChoice::Generated(style)) => Art::Generated { style: *style, title, seed: id, artwork: found.next() },
+        Some(CoverChoice::Generated(drawn)) => Art::Generated { drawn: *drawn, title, seed: id, artwork: found.next() },
         None => grid_of(found),
     }
 }
@@ -232,12 +294,12 @@ fn grid_of<'s>(covers: impl Iterator<Item = &'s str>) -> Art<'s> {
 }
 
 // the art at w by h cut to its shape, sitting on the surface colour until its pictures land, and covers come cropped to fill so any box works
-pub fn artwork<'a>(covers: &mut Covers<'_>, art: Art<'a>, shape: Shape, w: f32, h: f32) -> El<'a> {
+pub fn artwork<'a>(covers: &mut Covers<'_>, art: Art<'_>, shape: Shape, w: f32, h: f32) -> El<'a> {
     let tile = div().size(w, h).no_shrink().radius(shape.radius(w, h)).bg(*SURFACE).clip();
     match art {
         Art::Picture(url) | Art::Custom(url) => tile.child_opt(covers.get(url, w, h).map(|p| image(p).size(w, h))),
         Art::Mosaic(quarters) => tile.children(quarters.into_iter().enumerate().map(|(i, url)| quarter(covers, url, i, w * 0.5, h * 0.5))),
-        Art::Generated { .. } => generated(covers, tile, art, w, h),
+        Art::Generated { drawn, title, seed, artwork } => drawn_cover::cover(covers, tile, drawn, title, seed, artwork, w, h),
         Art::Liked(urls) => liked(covers, tile, urls, w, h),
         Art::Placeholder => tile.center().child(note(w.min(h) * NOTE_SHARE)),
     }
@@ -278,99 +340,8 @@ fn paint_liked(p: &mut Painter<'_>, rect: Rect, colors: [Color; QUARTERS]) {
     p.scene.fill(rect, 0.0, Fill::Radial { center: middle, radius: (rim, rim), inner: Color::TRANSPARENT, outer: Color::BLACK.with_alpha(0.22), eased: false });
 }
 
-// the phone saves these as pictures, here they're drawn live from the same recipe so a rename or a new top song shows straight away
-fn generated<'a>(covers: &mut Covers<'_>, tile: El<'a>, art: Art<'a>, w: f32, h: f32) -> El<'a> {
-    let Art::Generated { style, title, seed, artwork } = art else { return tile };
-    let colors = artwork.and_then(|url| swatch(covers, url)).map(Palette::from_color).unwrap_or_else(|| Palette::seeded(seed));
-    let s = w.min(h);
-    let (tile, ink) = match style {
-        CoverStyle::Backdrop => (backdrop(covers, tile, colors, artwork, w, h), Color::WHITE),
-        CoverStyle::Bloom => (gradient(tile, colors, w, h).child(bloom(colors.accent, s, w, h, false)).child(bloom(colors.accent, s, w, h, true)), INK_DARK),
-        _ => (gradient(tile, colors, w, h), INK_DARK),
-    };
-    let title = title.trim();
-    tile.child_if(!title.is_empty(), || cover_title(title, s, style == CoverStyle::GradientTop, ink))
-}
-
-// light in the top left corner to deep in the bottom right, the phone's middle stop is close enough to halfway that two stops do
-fn gradient<'a>(tile: El<'a>, colors: Palette, w: f32, h: f32) -> El<'a> {
-    let (light, deep) = (colors.light, colors.deep);
-    let wash = paint(move |p, rect| p.scene.fill(rect, 0.0, Fill::Linear { from: (rect.x, rect.y), to: (rect.right(), rect.bottom()), start: light, end: deep }));
-    tile.child(wash.absolute(Some(0.0), None, None, Some(0.0)).size(w, h))
-}
-
-// one of bloom's two big circles, centred on the middle of the left or right edge so they meet in the middle
-fn bloom<'a>(accent: Color, s: f32, w: f32, h: f32, right: bool) -> El<'a> {
-    let r = s * 0.56;
-    let left = if right { w - r } else { -r };
-    div()
-        .absolute(Some(h * 0.5 - r), None, None, Some(left))
-        .size(r * 2.0, r * 2.0)
-        .radius(r)
-        .bg_vertical(accent.lerp(Color::WHITE, 0.12), accent.lerp(Color::BLACK, 0.18))
-}
-
-// the top song's cover blurred and darkened under a fade to near black, or the palette's glows when there's no song yet
-fn backdrop<'a>(covers: &mut Covers<'_>, tile: El<'a>, colors: Palette, artwork: Option<&str>, w: f32, h: f32) -> El<'a> {
-    let full = |el: El<'a>| el.absolute(Some(0.0), None, None, Some(0.0)).size(w, h);
-    let tile = tile.bg(colors.dark);
-    let tile = match artwork.and_then(|url| covers.images.soft(covers.backend, url)) {
-        // the phone's colour filter takes the picture down to about three fifths, which a black veil does without touching the image
-        Some(soft) => tile.child(full(image(soft))).child(full(div().bg(Color::BLACK.with_alpha(0.38)))),
-        None => {
-            let spots = [(0.2, 0.25, colors.accent), (0.85, 0.4, colors.deep), (0.45, 0.95, colors.mid)];
-            tile.child(full(paint(move |p, rect| {
-                let reach = rect.w.max(rect.h) * 0.8;
-                for (x, y, c) in spots {
-                    let center = (rect.x + rect.w * x, rect.y + rect.h * y);
-                    p.scene.fill(rect, 0.0, Fill::Radial { center, radius: (reach, reach), inner: c.with_alpha(0.78), outer: c.with_alpha(0.0), eased: false });
-                }
-            })))
-        }
-    };
-    tile.child(full(div().bg_vertical(Color::BLACK.with_alpha(0.2), colors.dark.with_alpha(0.9))))
-}
-
-// the title at the top or the foot, up to three lines, sized with the cover the way the phone's 720 pixel picture is
-fn cover_title<'a>(title: &'a str, s: f32, at_top: bool, ink: Color) -> El<'a> {
-    let inset = s * 0.09;
-    let (top, bottom) = if at_top { (Some(inset), None) } else { (None, Some(inset)) };
-    col().absolute(top, None, bottom, Some(inset)).w(s * 0.78).child(text_raw(title, bold(s * 0.108, ink).tracking(-0.045).line_height(1.18).lines(3)))
-}
-
-// a drawn cover's colours, all one hue, light to deep is the gradient, accent the bloom and dark the backdrop's base (CoverPalette)
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Palette {
-    light: Color,
-    mid: Color,
-    deep: Color,
-    accent: Color,
-    dark: Color,
-}
-
-impl Palette {
-    // grey art stays grey, anything else is held between washed out and garish
-    fn from_color(color: Color) -> Self {
-        let (hue, sat, _) = hsl(color);
-        let sat = if sat < 0.12 { sat } else { sat.clamp(0.38, 0.8) };
-        let tone = |s: f32, l: f32| from_hsl(hue, s.clamp(0.0, 1.0), l);
-        Self { light: tone(sat * 0.55, 0.94), mid: tone(sat * 0.75, 0.76), deep: tone(sat, 0.52), accent: tone(sat, 0.44), dark: tone(sat * 0.55, 0.07) }
-    }
-
-    // no song to take colours from yet, so a steady hue from the playlist's id, the very one the phone picks
-    fn seeded(seed: &str) -> Self {
-        let hue = (java_hash(seed) & 0x7fff_ffff) % 360;
-        Self::from_color(from_hsl(hue as f32, 0.62, 0.5))
-    }
-}
-
-// java's string hash over utf-16, so a playlist gets the same colour here as on the phone
-fn java_hash(s: &str) -> i32 {
-    s.encode_utf16().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
-}
-
 // a cover's most telling colour from its 4 by 4 grid, asking for a small copy first when it hasn't been seen yet
-fn swatch(covers: &mut Covers<'_>, url: &str) -> Option<Color> {
+pub(super) fn swatch(covers: &mut Covers<'_>, url: &str) -> Option<Color> {
     if let Some(color) = covers.images.grid(url).and_then(vibrant) {
         return Some(color);
     }
@@ -422,7 +393,7 @@ fn average(colors: &[Color; QUARTERS]) -> Color {
 }
 
 // hue in degrees, saturation and lightness 0 to 1, the way android's ColorUtils works them out
-fn hsl(c: Color) -> (f32, f32, f32) {
+pub(super) fn hsl(c: Color) -> (f32, f32, f32) {
     let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
     let l = (max + min) * 0.5;
     let d = max - min;
@@ -440,7 +411,7 @@ fn hsl(c: Color) -> (f32, f32, f32) {
     (h * 60.0, s, l)
 }
 
-fn from_hsl(h: f32, s: f32, l: f32) -> Color {
+pub(super) fn from_hsl(h: f32, s: f32, l: f32) -> Color {
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
     let m = l - c * 0.5;
@@ -460,6 +431,25 @@ mod tests {
     use super::*;
     use mochy_core::youtube::models::{ArtistItem, PlaylistItem};
 
+    #[test]
+    fn player_and_collection_keep_square_art_and_fade_only_the_edges() {
+        for (width, height) in [(304.0, 540.0), (594.0, 760.0), (960.0, 540.0), (400.0, 960.0)] {
+            let bounds = Rect::new(84.0, 28.0, width, height);
+            for edge in [PAGE_EDGE, PLAYER_EDGE] {
+                let column = CoverColumn::new(bounds, edge);
+                let r = column.square;
+                assert!(bounds.holds(r));
+                assert_eq!(r.w, r.h);
+                assert!(column.fade_x() >= r.x + 0.79 * r.w && column.fade_x() < r.right());
+                assert!(column.fade_y() >= r.y + 0.80 * r.h && column.fade_y() < r.bottom());
+                // the foot mirrors as much of the cover as it has room for, so nothing in it is squashed
+                let (foot, share) = column.foot();
+                assert!(share == 1.0 || (foot.h - share * r.h).abs() < 0.01);
+                assert!((foot.bottom() - bounds.bottom()).abs() < 0.01);
+            }
+        }
+    }
+
     fn covers(urls: &[&str]) -> Vec<String> {
         urls.iter().map(|u| u.to_string()).collect()
     }
@@ -477,9 +467,9 @@ mod tests {
         let songs = covers(&["a", "b"]);
         let picked = CoverChoice::Picked("/covers/p.webp".into());
         assert_eq!(playlist_art(Some(&picked), "Mix", "p", &songs), Art::Custom("/covers/p.webp"));
-        let drawn = CoverChoice::Generated(CoverStyle::Bloom);
+        let drawn = CoverChoice::Generated(CoverStyle::Bloom.into());
         let art = playlist_art(Some(&drawn), "Mix", "p", &songs);
-        assert_eq!(art, Art::Generated { style: CoverStyle::Bloom, title: "Mix", seed: "p", artwork: Some("a") });
+        assert_eq!(art, Art::Generated { drawn: CoverStyle::Bloom.into(), title: "Mix", seed: "p", artwork: Some("a") });
         assert_eq!(art.lead(), Some("a"));
     }
 
@@ -492,31 +482,6 @@ mod tests {
         assert_eq!(Shape::Round.radius(138.0, 120.0), 60.0);
         assert_eq!(item_art(&artist), Art::Placeholder);
         assert_eq!(item_art(&playlist), Art::Picture("t"));
-    }
-
-    #[test]
-    fn style_keys_match_the_phone() {
-        for style in CoverStyle::ALL {
-            assert_eq!(CoverStyle::from_key(style.key()), Some(style));
-        }
-        assert_eq!(CoverStyle::from_key("gt"), Some(CoverStyle::GradientTop));
-        assert_eq!(CoverChoice::default(), CoverChoice::Generated(CoverStyle::GradientTop));
-    }
-
-    #[test]
-    fn seeded_colours_follow_javas_hash() {
-        assert_eq!(java_hash("abc"), 96354);
-        assert_eq!(java_hash("polygenelubricants"), i32::MIN);
-        let (hue, _, _) = hsl(Palette::seeded("abc").deep);
-        assert!((hue - 234.0).abs() < 1.0, "{hue}");
-    }
-
-    #[test]
-    fn grey_art_makes_a_grey_palette() {
-        let p = Palette::from_color(Color::rgba(0.5, 0.5, 0.5, 1.0));
-        assert!(hsl(p.deep).1 < 0.12);
-        let p = Palette::from_color(Color::rgba(0.9, 0.1, 0.1, 1.0));
-        assert!((hsl(p.deep).1 - 0.8).abs() < 0.01 && (hsl(p.light).2 - 0.94).abs() < 0.01);
     }
 
     #[test]

@@ -91,6 +91,27 @@ impl YouTubeClient {
         send_origin_headers: false,
     };
 
+    // plays what the vision client can't, like videos made for kids, and its links always go to the end
+    pub const IOS_PRODUCER: YouTubeClient = YouTubeClient {
+        name: "IOS_PRODUCER",
+        version: "0.147.945",
+        id: "92",
+        user_agent: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        api_origin: "https://www.youtube.com",
+        api_format_version: "1",
+        client_screen: None,
+        platform: None,
+        own_visitor_id: false,
+        send_origin_headers: false,
+    };
+
+    // who a song is asked of, best first, the ipad only giving a whole song now and then
+    pub const PLAYERS: [YouTubeClient; 3] = [Self::VISION_OS, Self::IOS_PRODUCER, Self::IPAD_OS];
+
     pub fn context(&self, visitor_data: Option<&str>) -> Value {
         let mut client = json!({
             "clientName": self.name,

@@ -117,7 +117,7 @@ async fn handle_connection(
         let video_id = rest.split('?').next().unwrap_or(rest);
         let info = match ctx.innertube.cached_stream(video_id).await {
             Some(s) => s,
-            None => ctx.innertube.stream(video_id, true).await?,
+            None => ctx.innertube.stream(video_id, &super::wish::Wish::default()).await?,
         };
 
         let mut req = ctx.innertube.stream_http.get(&info.url);

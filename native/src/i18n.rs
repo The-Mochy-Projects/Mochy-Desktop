@@ -1,6 +1,7 @@
 // the app's words in multiple languages: the english text written in the code is the key, so tr() swaps a &'static str as it's drawn and call sites stay as they are
 // owned text (song titles, lyrics, typed words) is never looked up, so a song called "Home" stays "Home"; formatted ui lines go through tr() by hand
 
+use crate::i18n_pages::{PATTERNS, WORDS};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -121,22 +122,22 @@ fn english_table() -> &'static HashMap<&'static str, &'static str> {
 
 fn korean_table() -> &'static HashMap<&'static str, &'static str> {
     static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    T.get_or_init(|| KO.iter().copied().collect())
+    T.get_or_init(|| KO.iter().copied().chain(WORDS.iter().map(|row| (row[0], row[1]))).collect())
 }
 
 fn spanish_table() -> &'static HashMap<&'static str, &'static str> {
     static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    T.get_or_init(|| ES.iter().copied().collect())
+    T.get_or_init(|| ES.iter().copied().chain(WORDS.iter().map(|row| (row[0], row[2]))).collect())
 }
 
 fn french_table() -> &'static HashMap<&'static str, &'static str> {
     static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    T.get_or_init(|| FR.iter().copied().collect())
+    T.get_or_init(|| FR.iter().copied().chain(WORDS.iter().map(|row| (row[0], row[3]))).collect())
 }
 
 fn portuguese_table() -> &'static HashMap<&'static str, &'static str> {
     static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
-    T.get_or_init(|| PT_BR.iter().copied().collect())
+    T.get_or_init(|| PT_BR.iter().copied().chain(WORDS.iter().map(|row| (row[0], row[4]))).collect())
 }
 
 // Keep persisted dates and library metadata language-neutral.
@@ -203,14 +204,17 @@ pub fn tr_str(s: &'static str) -> &'static str {
     tr_exact(s).unwrap_or(s)
 }
 
-fn patterns_for(lang: Language) -> &'static [(&'static str, &'static str)] {
-    match lang {
-        Language::Korean => &KO_PATTERNS,
-        Language::Spanish => &ES_PATTERNS,
-        Language::French => &FR_PATTERNS,
-        Language::PortugueseBrazilian => &PT_BR_PATTERNS,
-        _ => &[],
-    }
+fn patterns_for(lang: Language) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let (own, column) = match lang {
+        Language::Korean => (KO_PATTERNS, 1),
+        Language::Spanish => (ES_PATTERNS, 2),
+        Language::French => (FR_PATTERNS, 3),
+        Language::PortugueseBrazilian => (PT_BR_PATTERNS, 4),
+        _ => (&[][..], 0),
+    };
+    let shared = if own.is_empty() { &[][..] } else { PATTERNS };
+    // the longer lines go first, or a shorter pattern that ends the same way would swallow them
+    shared.iter().map(move |row| (row[0], row[column])).chain(own.iter().copied())
 }
 
 // matches s against an english pattern and writes the localized one: {} is any text and {n} only a number,
@@ -756,6 +760,26 @@ const PT_BR_PATTERNS: &[(&str, &str)] = &[
 // ==================== TRANSLATION TABLES ====================
 
 const KO: &[(&str, &str)] = &[
+    ("Graphics", "그래픽"),
+    ("Reduce GPU usage", "GPU 사용량 줄이기"),
+    ("Lighten blur effects and slow decorative motion. Scrolling stays responsive.", "흐림 효과와 장식 애니메이션을 줄이고 스크롤은 부드럽게 유지해요."),
+    ("Show Mochy in the menu bar", "메뉴 막대에 Mochy 표시"),
+    ("Automatic prioritizes smooth rendering.", "자동 모드는 부드러운 화면을 우선해요."),
+    ("Restart Mochy to apply your GPU choice.", "선택한 GPU를 사용하려면 Mochy를 다시 시작하세요."),
+    ("Saved GPU unavailable. Using automatic selection.", "저장된 GPU를 사용할 수 없어 자동으로 선택했어요."),
+    ("Manage Mochy", "Mochy 관리"),
+    ("Reset to onboarding", "초기 설정 다시 시작"),
+    ("Return to onboarding?", "초기 설정으로 돌아갈까요?"),
+    ("Mochy will restart at the welcome screen. Your profiles, settings, library and downloads will stay on this computer.", "Mochy가 시작 화면부터 다시 열려요. 프로필, 설정, 보관함, 다운로드는 그대로 유지돼요."),
+    ("Restart", "다시 시작"),
+    ("Uninstall", "제거"),
+    ("Uninstall Mochy", "Mochy 제거"),
+    ("Uninstall Mochy?", "Mochy를 제거할까요?"),
+    ("Uninstalling…", "제거 중…"),
+    ("Could not uninstall Mochy", "Mochy를 제거하지 못했어요"),
+    ("Mochy will close and open its uninstaller. Your library and downloads will be kept.", "Mochy를 닫고 제거 프로그램을 열어요. 보관함과 다운로드는 유지돼요."),
+    ("Move this copy of Mochy to the Trash and quit? Your library and downloads will be kept.", "이 Mochy 앱을 휴지통으로 옮기고 종료할까요? 보관함과 다운로드는 유지돼요."),
+    ("Remove this installation and quit? System packages may require authorization. Your library and downloads will be kept.", "이 앱을 제거하고 종료할까요? 시스템 패키지는 승인이 필요할 수 있어요. 보관함과 다운로드는 유지돼요."),
     ("Hide menu", "메뉴 숨기기"),
     ("Repeat", "반복"),
     ("Repeat off", "반복 끄기"),
@@ -1366,9 +1390,9 @@ const KO: &[(&str, &str)] = &[
     ("This song's file looks damaged, so it can't play.", "곡 파일이 손상된 것 같아 재생할 수 없어요."),
     ("This artist doesn't have a page on YouTube Music.", "이 아티스트는 YouTube Music에 페이지가 없어요."),
     ("YouTube is checking this isn't a bot. Try again in a moment.", "YouTube에서 봇인지 확인하고 있어요. 잠시 후 다시 시도하세요."),
-    ("YouTube took too long to answer. Check your connection and try again.", "YouTube 응답이 너무 늦어요. 연결을 확인하고 다시 시도하세요."),
     ("YouTube wants you signed in to play this one.", "이 곡은 YouTube 로그인이 필요해요."),
     ("YouTube wouldn't hand over this song. Try again in a moment.", "YouTube에서 이 곡을 받지 못했어요. 잠시 후 다시 시도하세요."),
+    ("YouTube doesn't have this song here any more.", "이제 YouTube에서 이 곡을 들을 수 없어요."),
     ("The download stopped partway. Try again.", "다운로드가 중간에 멈췄어요. 다시 시도하세요."),
     ("This song is already on this computer.", "이 곡은 이미 이 컴퓨터에 있어요."),
     ("Downloads aren't available on desktop yet.", "데스크톱에서는 아직 다운로드를 지원하지 않아요."),
@@ -1602,6 +1626,26 @@ const KO: &[(&str, &str)] = &[
 ];
 
 const ES: &[(&str, &str)] = &[
+    ("Graphics", "Gráficos"),
+    ("Reduce GPU usage", "Reducir el uso de la GPU"),
+    ("Lighten blur effects and slow decorative motion. Scrolling stays responsive.", "Reduce el desenfoque y las animaciones sin afectar al desplazamiento."),
+    ("Show Mochy in the menu bar", "Mostrar Mochy en la barra de menús"),
+    ("Automatic prioritizes smooth rendering.", "El modo automático prioriza la fluidez."),
+    ("Restart Mochy to apply your GPU choice.", "Reinicia Mochy para usar la GPU elegida."),
+    ("Saved GPU unavailable. Using automatic selection.", "La GPU guardada no está disponible. Se usa el modo automático."),
+    ("Manage Mochy", "Gestionar Mochy"),
+    ("Reset to onboarding", "Repetir configuración inicial"),
+    ("Return to onboarding?", "¿Volver a la configuración inicial?"),
+    ("Mochy will restart at the welcome screen. Your profiles, settings, library and downloads will stay on this computer.", "Mochy se reiniciará en la bienvenida. Se conservarán los perfiles, ajustes, biblioteca y descargas."),
+    ("Restart", "Reiniciar"),
+    ("Uninstall", "Desinstalar"),
+    ("Uninstall Mochy", "Desinstalar Mochy"),
+    ("Uninstall Mochy?", "¿Desinstalar Mochy?"),
+    ("Uninstalling…", "Desinstalando…"),
+    ("Could not uninstall Mochy", "No se pudo desinstalar Mochy"),
+    ("Mochy will close and open its uninstaller. Your library and downloads will be kept.", "Mochy se cerrará y abrirá el desinstalador. Se conservarán tu biblioteca y tus descargas."),
+    ("Move this copy of Mochy to the Trash and quit? Your library and downloads will be kept.", "¿Mover esta copia de Mochy a la papelera y salir? Se conservarán tu biblioteca y tus descargas."),
+    ("Remove this installation and quit? System packages may require authorization. Your library and downloads will be kept.", "¿Quitar esta instalación y salir? Los paquetes del sistema pueden requerir autorización. Se conservarán tu biblioteca y tus descargas."),
     ("Hide menu", "Ocultar el menú"),
     (" (failed)", " (falló)"),
     ("Time", "Duración"),
@@ -1649,7 +1693,6 @@ const ES: &[(&str, &str)] = &[
     ("Sync library", "Sincronizar biblioteca"),
     ("Sync profile", "Sincronizar perfil"),
     ("Timing offset", "Ajuste de sincronización"),
-    ("Source order", "Orden de las fuentes"),
     ("your device", "tu dispositivo"),
     ("Nothing here yet", "Todavía no hay nada aquí"),
     ("Sync now", "Sincronizar ahora"),
@@ -1695,7 +1738,6 @@ const ES: &[(&str, &str)] = &[
     ("Hide from my playlists", "Ocultar de mis listas"),
     ("Show in my playlists", "Mostrar en mis listas"),
     ("nothing here", "Sin contenido"),
-    ("Light", "Ligera"),
     ("By", "Por"),
     ("About from", "Información de"),
     ("its own player", "su propio reproductor"),
@@ -1853,7 +1895,6 @@ const ES: &[(&str, &str)] = &[
     ("Drag a block to move it. Drag its lower-right handle to resize it.", "Arrastrá un bloque para moverlo. Arrastrá su esquina inferior derecha para cambiar el tamaño."),
     ("Reset layout", "Restablecer diseño"),
     ("Save layout", "Guardar diseño"),
-    ("Cover", "Portada"),
     ("Playback controls", "Controles de reproducción"),
     ("Bring playback here", "Traer reproducción a esta PC"),
     ("File unavailable", "Archivo no disponible"),
@@ -2014,14 +2055,10 @@ const ES: &[(&str, &str)] = &[
     ("The public catalog has no modules right now.", "El catálogo público no tiene módulos por ahora."),
     ("Couldn't load the module catalog. Check your connection and try again.", "No se pudo cargar el catálogo de módulos. Revisá tu conexión e intentalo de nuevo."),
     ("Couldn't read the module catalog.", "No se pudo leer el catálogo de módulos."),
-    ("Looking for missing lyrics…", "Buscando las letras faltantes…"),
     ("Already looking for missing lyrics…", "La búsqueda de letras faltantes ya está en curso…"),
-    ("Save missing covers", "Guardar portadas faltantes"),
-    ("Saving missing covers…", "Guardando las portadas faltantes…"),
     ("Already saving missing covers…", "La descarga de portadas ya está en curso…"),
     ("Finishing download…", "Finalizando descarga…"),
     ("Downloading", "Descargando"),
-    ("Downloads", "Descargas"),
     ("Downloaded songs are available here without internet.", "Las canciones descargadas aparecen acá y se pueden escuchar sin internet."),
     ("Available offline", "Disponible sin conexión"),
     ("Download failed", "No se pudo descargar"),
@@ -2510,9 +2547,9 @@ const ES: &[(&str, &str)] = &[
     ("This song's file looks damaged, so it can't play.", "El archivo de esta canción parece dañado, no se puede reproducir."),
     ("This artist doesn't have a page on YouTube Music.", "Este artista no tiene página en YouTube Music."),
     ("YouTube is checking this isn't a bot. Try again in a moment.", "YouTube está verificando que no seas un bot. Inténtalo en un momento."),
-    ("YouTube took too long to answer. Check your connection and try again.", "YouTube tardó demasiado en responder. Verifica tu conexión e inténtalo de nuevo."),
     ("YouTube wants you signed in to play this one.", "YouTube quiere que inicies sesión para reproducir esta."),
     ("YouTube wouldn't hand over this song. Try again in a moment.", "YouTube no entregó esta canción. Inténtalo en un momento."),
+    ("YouTube doesn't have this song here any more.", "YouTube ya no tiene esta canción aquí."),
     ("The download stopped partway. Try again.", "La descarga se detuvo a medias. Inténtalo de nuevo."),
     ("This song is already on this computer.", "Esta canción ya está en este ordenador."),
     ("Downloads aren't available on desktop yet.", "Las descargas no están disponibles en escritorio aún."),
@@ -2742,6 +2779,26 @@ const ES: &[(&str, &str)] = &[
 ];
 
 const FR: &[(&str, &str)] = &[
+    ("Graphics", "Graphismes"),
+    ("Reduce GPU usage", "Réduire l’utilisation du GPU"),
+    ("Lighten blur effects and slow decorative motion. Scrolling stays responsive.", "Allège le flou et les animations tout en gardant un défilement fluide."),
+    ("Show Mochy in the menu bar", "Afficher Mochy dans la barre des menus"),
+    ("Automatic prioritizes smooth rendering.", "Le mode automatique privilégie la fluidité."),
+    ("Restart Mochy to apply your GPU choice.", "Redémarrez Mochy pour utiliser le GPU choisi."),
+    ("Saved GPU unavailable. Using automatic selection.", "GPU enregistré indisponible. Sélection automatique activée."),
+    ("Manage Mochy", "Gérer Mochy"),
+    ("Reset to onboarding", "Reprendre la configuration initiale"),
+    ("Return to onboarding?", "Revenir à la configuration initiale ?"),
+    ("Mochy will restart at the welcome screen. Your profiles, settings, library and downloads will stay on this computer.", "Mochy redémarrera sur l’écran d’accueil. Vos profils, réglages, bibliothèque et téléchargements seront conservés."),
+    ("Restart", "Redémarrer"),
+    ("Uninstall", "Désinstaller"),
+    ("Uninstall Mochy", "Désinstaller Mochy"),
+    ("Uninstall Mochy?", "Désinstaller Mochy ?"),
+    ("Uninstalling…", "Désinstallation…"),
+    ("Could not uninstall Mochy", "Impossible de désinstaller Mochy"),
+    ("Mochy will close and open its uninstaller. Your library and downloads will be kept.", "Mochy se fermera et lancera la désinstallation. Votre bibliothèque et vos téléchargements seront conservés."),
+    ("Move this copy of Mochy to the Trash and quit? Your library and downloads will be kept.", "Mettre cette copie de Mochy à la corbeille et quitter ? Votre bibliothèque et vos téléchargements seront conservés."),
+    ("Remove this installation and quit? System packages may require authorization. Your library and downloads will be kept.", "Supprimer cette installation et quitter ? Les paquets système peuvent nécessiter une autorisation. Votre bibliothèque et vos téléchargements seront conservés."),
     ("Hide menu", "Masquer le menu"),
     ("Repeat", "Répétition"),
     ("Repeat off", "Répétition désactivée"),
@@ -3352,9 +3409,9 @@ const FR: &[(&str, &str)] = &[
     ("This song's file looks damaged, so it can't play.", "Le fichier de ce titre semble endommagé, impossible à lire."),
     ("This artist doesn't have a page on YouTube Music.", "Cet artiste n'a pas de page YouTube Music."),
     ("YouTube is checking this isn't a bot. Try again in a moment.", "YouTube vérifie que vous n'êtes pas un bot. Réessayez dans un instant."),
-    ("YouTube took too long to answer. Check your connection and try again.", "YouTube a mis trop de temps à répondre. Vérifiez connexion."),
     ("YouTube wants you signed in to play this one.", "YouTube veut que vous soyez connecté pour lire ceci."),
     ("YouTube wouldn't hand over this song. Try again in a moment.", "YouTube n'a pas donné ce titre. Réessayez dans un instant."),
+    ("YouTube doesn't have this song here any more.", "YouTube n'a plus ce titre ici."),
     ("The download stopped partway. Try again.", "Le téléchargement a stoppé à mi-chemin. Réessayez."),
     ("This song is already on this computer.", "Ce titre est déjà sur cet ordi."),
     ("Downloads aren't available on desktop yet.", "Téléchargements pas dispo sur bureau encore."),
@@ -3588,6 +3645,26 @@ const FR: &[(&str, &str)] = &[
 ];
 
 const PT_BR: &[(&str, &str)] = &[
+    ("Graphics", "Gráficos"),
+    ("Reduce GPU usage", "Reduzir o uso da GPU"),
+    ("Lighten blur effects and slow decorative motion. Scrolling stays responsive.", "Reduz o desfoque e as animações sem afetar a rolagem."),
+    ("Show Mochy in the menu bar", "Mostrar Mochy na barra de menus"),
+    ("Automatic prioritizes smooth rendering.", "O modo automático prioriza a fluidez."),
+    ("Restart Mochy to apply your GPU choice.", "Reinicie o Mochy para usar a GPU selecionada."),
+    ("Saved GPU unavailable. Using automatic selection.", "GPU salva indisponível. Seleção automática ativada."),
+    ("Manage Mochy", "Gerenciar o Mochy"),
+    ("Reset to onboarding", "Refazer configuração inicial"),
+    ("Return to onboarding?", "Voltar à configuração inicial?"),
+    ("Mochy will restart at the welcome screen. Your profiles, settings, library and downloads will stay on this computer.", "O Mochy reiniciará na tela de boas-vindas. Seus perfis, ajustes, biblioteca e downloads serão mantidos."),
+    ("Restart", "Reiniciar"),
+    ("Uninstall", "Desinstalar"),
+    ("Uninstall Mochy", "Desinstalar o Mochy"),
+    ("Uninstall Mochy?", "Desinstalar o Mochy?"),
+    ("Uninstalling…", "Desinstalando…"),
+    ("Could not uninstall Mochy", "Não foi possível desinstalar o Mochy"),
+    ("Mochy will close and open its uninstaller. Your library and downloads will be kept.", "O Mochy fechará e abrirá o desinstalador. Sua biblioteca e seus downloads serão mantidos."),
+    ("Move this copy of Mochy to the Trash and quit? Your library and downloads will be kept.", "Mover esta cópia do Mochy para o Lixo e sair? Sua biblioteca e seus downloads serão mantidos."),
+    ("Remove this installation and quit? System packages may require authorization. Your library and downloads will be kept.", "Remover esta instalação e sair? Pacotes do sistema podem exigir autorização. Sua biblioteca e seus downloads serão mantidos."),
     ("Hide menu", "Ocultar o menu"),
     ("Repeat", "Repetição"),
     ("Repeat off", "Repetição desativada"),
@@ -4198,9 +4275,9 @@ const PT_BR: &[(&str, &str)] = &[
     ("This song's file looks damaged, so it can't play.", "O arquivo desta música parece danificado, não dá para tocar."),
     ("This artist doesn't have a page on YouTube Music.", "Este artista não tem página no YouTube Music."),
     ("YouTube is checking this isn't a bot. Try again in a moment.", "YouTube está checando se você não é bot. Tente de novo num momento."),
-    ("YouTube took too long to answer. Check your connection and try again.", "YouTube demorou demais para responder. Verifique sua conexão e tente de novo."),
     ("YouTube wants you signed in to play this one.", "YouTube quer que você entre para tocar esta."),
     ("YouTube wouldn't hand over this song. Try again in a moment.", "YouTube não passou esta música. Tente de novo num momento."),
+    ("YouTube doesn't have this song here any more.", "O YouTube não tem mais esta música aqui."),
     ("The download stopped partway. Try again.", "O download parou no meio. Tente de novo."),
     ("This song is already on this computer.", "Esta música já está neste computador."),
     ("Downloads aren't available on desktop yet.", "Downloads não estão disponíveis no desktop ainda."),
@@ -4448,10 +4525,10 @@ mod tests {
 
     #[test]
     fn table_has_no_duplicate_keys() {
-        assert_eq!(korean_table().len(), KO.len());
-        assert_eq!(spanish_table().len(), ES.len());
-        assert_eq!(french_table().len(), FR.len());
-        assert_eq!(portuguese_table().len(), PT_BR.len());
+        assert_eq!(korean_table().len(), KO.len() + WORDS.len());
+        assert_eq!(spanish_table().len(), ES.len() + WORDS.len());
+        assert_eq!(french_table().len(), FR.len() + WORDS.len());
+        assert_eq!(portuguese_table().len(), PT_BR.len() + WORDS.len());
     }
 
     #[test]
@@ -4507,10 +4584,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_new_pages_read_in_every_language() {
+        let pages = [include_str!("pages/artist.rs"), include_str!("pages/artist_banner.rs"), include_str!("pages/downloads.rs"), include_str!("pages/library.rs"), include_str!("pages/library_head.rs"), include_str!("pages/library_home.rs"), include_str!("pages/library_tiles.rs"), include_str!("pages/profile.rs"), include_str!("pages/sorting.rs"), include_str!("shell/lyrics_menu.rs"), include_str!("shell/playlist_form.rs"), include_str!("shell/profile_menu.rs"), include_str!("shell/sort_menu.rs"), include_str!("shell/settings.rs"), include_str!("shell/settings_app.rs"), include_str!("shell/settings_local.rs"), include_str!("shell/settings_look.rs"), include_str!("shell/settings_player.rs"), include_str!("shell/settings_quality.rs"), include_str!("shell/settings_sound.rs")];
+        let is_name = |s: &str| ["Mochy", "FLAC", "Apple Lossless", "AAC", "Opus", "Vorbis", "MP3", "English", "Português (BR)", "Français", "Español"].contains(&s);
+        let shown = pages.iter().flat_map(|s| s.split("#[cfg(test)]").next().unwrap().split('"').skip(1).step_by(2));
+        for line in shown.filter(|s| s.len() > 1 && s.chars().next().is_some_and(char::is_uppercase) && !s.contains('{') && !is_name(s)) {
+            assert!(untold(line).is_empty(), "{:?}: {line}", untold(line));
+        }
+    }
+
     // the languages a line would still show up in english in, names of services stay as they are everywhere
     fn untold(line: &str) -> Vec<Language> {
         let is_name = ["Spotify", "Apple Music", "Tidal", "YouTube Music", "Google"].contains(&line);
-        let is_told = |lang: Language| is_name || table_for(lang).contains_key(line) || patterns_for(lang).iter().any(|(en, there)| fill(lang, en, there, line).is_some());
+        let is_told = |lang: Language| is_name || table_for(lang).contains_key(line) || patterns_for(lang).any(|(en, there)| fill(lang, en, there, line).is_some());
         [Language::Korean, Language::Spanish, Language::French, Language::PortugueseBrazilian].into_iter().filter(|lang| !is_told(*lang)).collect()
     }
 

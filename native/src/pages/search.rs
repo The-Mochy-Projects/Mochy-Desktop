@@ -1185,6 +1185,8 @@ mod tests {
             recap: MonthRecap { month_label: String::new(), plays: 0, minutes: 0, top_songs: vec![], top_artists: vec![] },
             device_playlists: vec![],
             lyrics_offsets: std::collections::HashMap::new(),
+            plays: std::collections::HashMap::new(),
+            listened_minutes: 0,
         }
     }
 

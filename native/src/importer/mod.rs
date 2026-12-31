@@ -9,6 +9,7 @@ mod youtube;
 
 pub(crate) use choose::COVER;
 pub(crate) use parts::{bar as light_bar, counted};
+pub(crate) use youtube::last_synced;
 
 use crate::gfx::ImageId;
 use crate::imports::{Ask, State, Step};

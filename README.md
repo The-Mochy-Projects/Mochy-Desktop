@@ -72,9 +72,31 @@ Animated album covers are decoded by `ffmpeg`. Without it, covers stay still and
 
 # FAQ
 
+**How do I choose a GPU or reduce graphics usage?**
+
+Open **Settings → Look & motion → Performance**. Automatic prioritizes smooth rendering and falls back to other compatible hardware. The selector lists GPUs available to the current graphics backend. Choose one and restart Mochy to apply it. The choice stays on this computer. If that adapter becomes unavailable, Mochy tries automatic selection again.
+
+**Reduce GPU usage** is on by default. It slows decorative animations, pauses moving covers when playback stops and uses a lighter progressive blur at Ultra low quality. You can still scroll at the display's refresh rate.
+
+**How do I choose the sound quality or the format?**
+
+Go to **Settings → Quality & downloads**. Playing and downloads each have their own choice of Best or Light, and an order of formats you can drag, from FLAC to MP3. Mochy goes for the first one a song comes in.
+
+**How do I get a live player background?**
+
+In **Settings → Player & lyrics → Cover**, turn on **Moving covers** or **Music videos as covers**, then enable **Show it behind the player too**. The edge-to-edge player mirrors the blurred video into the lyrics area. Tracks without video use the album art.
+
+**How do I keep music playing when I close the window?**
+
+Under **Settings → General**, enable **Keep playing in tray when closed**. On macOS, enable **Show Mochy in the menu bar**. Linux supports StatusNotifierItem trays and optional GNOME top bar controls. Use the tray or menu bar to return to the player, open Settings or quit. The macOS app menus also work when the status icon is hidden.
+
+**How do I run setup again or remove Mochy?**
+
+Go to **Settings → Start over → Manage Mochy**. **See the welcome screen again** restarts the welcome flow and keeps your settings, profiles, library and downloads. **Uninstall Mochy** asks before removing the app. macOS moves the app bundle to the Trash. Windows starts the uninstaller. Linux can remove supported system packages or move a local installation to the Trash. Other installations may require the tool that installed them.
+
 **Q: Do I need the phone app?**
 
-A: Nope, Mochy Desktop works on its own. If you do have Mochy on your phone, pair them in Settings → Device integration and they keep each other in sync.
+A: Nope, Mochy Desktop works on its own. If you do have Mochy on your phone, pair them in Settings → Phones & devices and they keep each other in sync.
 
 **Q: Can I change how Mochy looks?**
 
@@ -178,7 +200,7 @@ cargo build --release --manifest-path native/Cargo.toml   # build only
 
 ### Optional keys
 
-Mochy builds fine without these, people then type their own under Settings → Integrations. To bake them in, set them in your terminal before building (or as repository secrets for the GitHub workflow):
+Mochy builds fine without these, people then type their own under Settings → Connected apps. To bake them in, set them in your terminal before building (or as repository secrets for the GitHub workflow):
 
 ```bash
 export LASTFM_API_KEY=...

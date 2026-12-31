@@ -1,7 +1,7 @@
 // what's playing and what's next, picking a song, youtube's radio behind it, endless autoplay, the next song fetched early for gapless and crossfade, and what to do when a song won't play
 
 use super::alert::{Alert, AlertAction};
-use super::settings_prefs::{animated_covers_enabled, autoplay_enabled, canvas_high_quality, crossfade_secs, high_quality_stream, pref_bool, pref_f32, yt_video_enabled};
+use super::settings_prefs::{animated_covers_enabled, autoplay_enabled, canvas_high_quality, crossfade_secs, stream_wish, pref_bool, pref_f32, yt_video_enabled};
 use super::{LyricsState, Shell};
 use crate::backend::Playable;
 use mochy_core::library::PlayerSession;
@@ -57,6 +57,8 @@ mod repeat_tests {
 
 // the next song's stream is asked for this long before the current one ends (plus the crossfade)
 const PREFETCH_LEAD: f64 = 30.0;
+// how long a failed early fetch waits, since asking again on the very next frame sent thousands of requests while offline
+const PREFETCH_RETRY_SECS: f32 = 5.0;
 
 // autoplay keeps at least this many songs waiting after the one playing
 const AUTOPLAY_AHEAD: usize = 3;
@@ -92,6 +94,8 @@ pub(crate) struct PlayQueue {
     // song ids whose stream was asked for, the one to play now and the one fetched early to follow it
     pub want_now: Option<String>,
     pub want_next: Option<String>,
+    // the song that couldn't be fetched early and when, so it's asked for again after a breather
+    pub next_failed: Option<(String, f32)>,
     // the song the player has been handed to follow on by itself
     pub queued_id: Option<String>,
     pub radio: Option<Radio>,
@@ -365,7 +369,7 @@ impl Shell {
                 // its stream is already on the way, so it plays as soon as it lands
                 self.play.want_next = None;
             } else {
-                self.backend.stream_for_handoff(&song, high_quality_stream(&self.settings), fresh, tag.clone());
+                self.backend.stream_for_handoff(&song, stream_wish(&self.settings), fresh, tag.clone());
             }
             self.play.want_now = Some(song.id.clone());
         }
@@ -613,6 +617,7 @@ impl Shell {
         }
         if self.play.want_next.as_deref() == Some(song_id.as_str()) {
             self.play.want_next = None;
+            self.play.next_failed = result.is_err().then(|| (song_id.clone(), self.clock_at));
             let still_next = self.queue.get(self.index + 1).is_some_and(|s| s.id == song_id);
             if let (Ok(song), true, true) = (result, still_next, self.repeat == REPEAT_OFF) {
                 let loudness = if self.settings.normalize_volume { song.loudness_db } else { None };
@@ -747,18 +752,20 @@ impl Shell {
     }
 
     // nudges the current song's lyrics offset by delta_ms, or resets it to 0 when none
-    pub(crate) fn adjust_lyrics_offset(&mut self, delta_ms: Option<i32>) {
+    // moves this song's lyrics sooner or later on screen right away, and none puts them back in time
+    pub(crate) fn nudge_lyrics(&mut self, by_ms: Option<i32>) {
         let Some(song_id) = self.current.as_ref().map(|s| s.id.clone()) else { return };
-        let next = match delta_ms {
-            Some(delta) => self.song_lyrics_offset_ms().saturating_add(delta).clamp(-15_000, 15_000),
-            None => 0,
+        match by_ms.map_or(0, |by| self.song_lyrics_offset_ms().saturating_add(by).clamp(-15_000, 15_000)) {
+            0 => self.lyrics_offsets.remove(&song_id),
+            next => self.lyrics_offsets.insert(song_id, next),
         };
-        if next == 0 {
-            self.lyrics_offsets.remove(&song_id);
-        } else {
-            self.lyrics_offsets.insert(song_id.clone(), next);
+    }
+
+    // written down once the button is let go, not for every step along the way
+    pub(crate) fn save_lyrics_offset(&mut self) {
+        if let Some(song) = &self.current {
+            self.backend.set_lyrics_offset(song.id.clone(), self.song_lyrics_offset_ms());
         }
-        self.backend.set_lyrics_offset(song_id, next);
     }
 
     // the player's news since the last frame, a song that finished, moved on by itself or couldn't play, and it runs while the window is hidden too
@@ -838,7 +845,7 @@ impl Shell {
                 // Restart the current song by re-streaming it (seek doesn't work on all streams)
                 if let Some(song) = self.current.clone() {
                     self.play.want_now = Some(song.id.clone());
-                    self.backend.stream(&song, high_quality_stream(&self.settings), false);
+                    self.backend.stream(&song, stream_wish(&self.settings), false);
                 }
             } else if self.repeat == REPEAT_ALL {
                 if let Some(index) = repeat_queue_index(self.index, self.queue.len()) {
@@ -883,9 +890,12 @@ impl Shell {
         if duration <= 0.0 || duration - position > PREFETCH_LEAD + self.player.crossfade() as f64 {
             return;
         }
+        if self.play.next_failed.as_ref().is_some_and(|(failed, at)| *failed == next && (self.clock_at - at).abs() < PREFETCH_RETRY_SECS) {
+            return;
+        }
         self.play.want_next = Some(next.clone());
         if let Some(song) = next_song {
-            self.backend.stream(&song, high_quality_stream(&self.settings), false);
+            self.backend.stream(&song, stream_wish(&self.settings), false);
         }
     }
 
@@ -971,7 +981,18 @@ impl Shell {
             }
             AlertAction::Skip => self.next(),
             AlertAction::InstallUpdate => self.install_update(),
-            AlertAction::Dismiss | AlertAction::UpdateLater => {}
+            AlertAction::ResetSettings => super::settings_app::reset(self),
+            AlertAction::Onboarding => {
+                match crate::system::reopen(&["--setup", "--onboarding"]) {
+                    Ok(()) => self.window_request = Some(super::WindowRequest::Quit),
+                    Err(e) => self.toast(format!("Could not open setup ({e}).")),
+                }
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            AlertAction::Uninstall => super::settings_app::start_removal(self),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            AlertAction::Uninstall => {}
+            AlertAction::Dismiss | AlertAction::UpdateLater | AlertAction::Cancel => {}
         }
     }
 }
@@ -992,6 +1013,9 @@ impl Shell {
         self.queue = session.queue;
         self.index = session.index;
         self.current = Some(song);
+        // its words and moving cover are looked up now, or the lyrics would say to pick a song until it's played
+        self.bg_media_pending = true;
+        self.resume_foreground_media();
         self.push_player_mirror(true);
     }
 

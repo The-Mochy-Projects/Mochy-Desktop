@@ -158,9 +158,9 @@ bar {
     padding: 5px 11px 5px 7px;
     gap: 8px;
     border-radius: 50%;
-    background: rgba(20, 20, 22, 0.72);
-    backdrop-filter: blur(48px) saturate(1.8);
-    box-shadow: 0px 12px 32px rgba(0, 0, 0, 0.48);
+    background: rgba(22, 22, 25, 0.4);
+    backdrop-filter: blur(40px) saturate(1.9);
+    box-shadow: 0px 10px 30px rgba(0, 0, 0, 0.3);
     align-items: center;
     content: "song previous play next line shuffle repeat queue lyrics progress";
 }
@@ -308,8 +308,8 @@ collection-text { font-size: 14px; color: rgba(255, 255, 255, 0.75) }
 collection-cover { width: 172px; border-radius: 26px; background: var(--surface) }
 collection-title.artist { font-size: clamp(44px, 5vw, 84px); letter-spacing: -0.055 }
 collection-text.artist { font-size: 16px; font-weight: bold; color: rgba(255, 255, 255, 0.86) }
-collection-cover.artist { width: 124px; margin: 0px 0px 14px 0px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, 0.18) }
-hero.artist { height: clamp(380px, 62vh, 620px) }
+collection-cover.artist { width: 112px; margin: 0px 0px 14px 0px; border-radius: 50% }
+hero.artist { height: clamp(400px, 64vh, 640px) }
 
 /* what the other pages are made of */
 page-title { font-size: max(40px, calc(var(--u) * 56)); font-weight: bold; letter-spacing: -0.055 }
@@ -351,14 +351,14 @@ button.round.open { background: white; color: black }
 button.small { height: 31px; padding: 0px 13px; font-size: 12px; background: rgba(255, 255, 255, 0.09) }
 button.small:hover { background: rgba(255, 255, 255, 0.18) }
 button.big { height: 46px; padding: 0px 24px; font-size: 15px; icon-size: 15px }
-button.round.big { width: 46px; padding: 0px; icon-size: 17px; background: rgba(255, 255, 255, 0.86); color: black }
-button.round.big:hover { background: white }
+button.round.big { width: 46px; padding: 0px; icon-size: 17px; background: rgba(255, 255, 255, 0.16) }
+button.round.big:hover { background: rgba(255, 255, 255, 0.26) }
 
 field { height: 44px; padding: 0px 16px; border-radius: 22px; background: rgba(255, 255, 255, 0.1); font-size: 14px; icon-size: 15px }
 field.big { height: 48px; padding: 0px 18px; border-radius: 24px; font-size: 15px; icon-size: 16px }
 
 tile { border-radius: 30px; background: #1f1f20; transition: background 0.18s ease, transform 0.2s ease }
-tile.artist { height: 168px; padding: 24px; gap: 10px; margin: 0px 24px 0px 0px }
+tile.artist { padding: 24px; gap: 10px }
 tile.artist:hover { background: #29292a }
 tile.mood { height: 88px; background: none; border-radius: 28px }
 tile.mood:hover { transform: scale(1.02) }
@@ -391,4 +391,4 @@ app.phone hero-dots { bottom: 40px }
 app.phone collection { layout: table; padding: 64px 0px 0px 0px }
 app.phone collection-cover { width: 116px }
 app.phone collection track { content: "cover names more" }
-app.phone tile.artist { margin: 0px 12px 0px 0px; padding: 16px }
+app.phone tile.artist { padding: 16px }

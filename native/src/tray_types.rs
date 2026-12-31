@@ -1,5 +1,5 @@
 // the windows menu has a single toggle item, so showwindow and hidewindow are only built on linux
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow(Option<String>),
@@ -8,6 +8,9 @@ pub enum TrayCommand {
     PlayPause,
     Next,
     Previous,
+    Settings,
+    #[cfg(target_os = "macos")]
+    Mac(MacAction),
     Quit,
 }
 
@@ -22,4 +25,10 @@ pub struct TraySnapshot {
     pub can_control: bool,
     // the tray icon hides itself while the gnome top bar buttons already show mochy in the panel
     pub hide_icon: bool,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacAction {
+    Import, Cut, Copy, Paste, SelectAll, Search, Home, Local, Library, Sidebar, Player, Help, Report,
 }

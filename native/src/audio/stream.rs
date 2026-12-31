@@ -126,6 +126,33 @@ impl StreamBuffer {
         }
     }
 
+    // a copy of the song's first n bytes once they're here, or all of it once the download is done; none
+    // while they're still on their way or the download failed
+    pub fn prefix(&self, n: usize) -> Option<Vec<u8>> {
+        match &self.backing {
+            Backing::Memory { bytes, .. } => {
+                let b = bytes.lock().ok()?;
+                if b.failed || b.dropped {
+                    return None;
+                }
+                (b.data.len() >= n || b.done).then(|| b.data[..n.min(b.data.len())].to_vec())
+            }
+            Backing::File { path, len } => {
+                let mut out = vec![0u8; n.min(*len as usize)];
+                File::open(path).ok()?.read_exact(&mut out).ok()?;
+                Some(out)
+            }
+        }
+    }
+
+    // the whole file's size when it's known, a guess for a song that comes in pieces
+    pub fn total(&self) -> Option<u64> {
+        match &self.backing {
+            Backing::Memory { bytes, .. } => bytes.lock().ok()?.total,
+            Backing::File { len, .. } => Some(*len),
+        }
+    }
+
     // how far the download got, so a dropped connection can pick up from there
     pub fn len(&self) -> u64 {
         match &self.backing {

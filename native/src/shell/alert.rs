@@ -17,6 +17,10 @@ pub(crate) enum AlertAction {
     Dismiss,
     InstallUpdate,
     UpdateLater,
+    Cancel,
+    Onboarding,
+    Uninstall,
+    ResetSettings,
 }
 
 impl AlertAction {
@@ -27,6 +31,10 @@ impl AlertAction {
             Self::Dismiss => "OK",
             Self::InstallUpdate => "Update now",
             Self::UpdateLater => "Later",
+            Self::Cancel => "Cancel",
+            Self::Onboarding => "Restart",
+            Self::Uninstall => "Uninstall",
+            Self::ResetSettings => "Reset",
         }
     }
 }
@@ -59,6 +67,10 @@ impl Alert {
 // which button was pressed this frame if any, and a click on the dim around the card counts as the first, gentle one
 pub(super) fn clicked(shell: &Shell, ui: &Ui) -> Option<AlertAction> {
     let alert = shell.alert.as_ref()?;
+    // Never interpret a press on a previous dialog as consent for a new action.
+    if shell.alert_shown.as_ref()?.actions != alert.actions {
+        return None;
+    }
     if ui.clicked(id("alert-scrim")) {
         let gentle = alert.actions.first().copied().filter(|a| *a == AlertAction::UpdateLater);
         return Some(gentle.unwrap_or(AlertAction::Dismiss));

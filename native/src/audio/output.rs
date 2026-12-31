@@ -196,6 +196,10 @@ fn open_on(device: &cpal::Device, shared: Arc<Shared>, make_ring: &mut impl FnMu
     // a device unplugged or switched off ends the stream, and the player rebuilds it on the next frame
     let lost = shared.clone();
     let errors = move |e: cpal::Error| {
+        // the speaker carries on by itself after a hiccup, and opening it again on a busy computer only made the gap longer
+        if matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied) {
+            return;
+        }
         crate::diag::log(&format!("sound output stream error: {e}"));
         lost.lost.store(true, Ordering::Release);
     };

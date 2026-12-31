@@ -287,7 +287,6 @@ impl Ui {
                 s.offset = at;
                 s.target = at;
                 self.wheeled.insert(scroll, time);
-                self.moving = true;
             }
         }
         // lit under the pointer or while dragged, and for a moment after the view scrolls, then it fades back
@@ -577,6 +576,11 @@ impl Ui {
         self.hits.iter().rev().find(|h| h.id == id).map(|h| h.full)
     }
 
+    // where a box drawn earlier this frame landed, for something that has to line up with it right away
+    pub fn rect_now(&self, id: Id) -> Option<Rect> {
+        self.next_hits.iter().rev().find(|h| h.id == id).map(|h| h.full)
+    }
+
     // whether the pointer sits anywhere inside this box's visible rect, even over its children
     pub fn pointer_in(&self, id: Id) -> bool {
         let Some((x, y)) = self.input.pointer else { return false };
@@ -591,6 +595,39 @@ impl Ui {
     // how far a scroll view has scrolled so far
     pub fn scroll_offset(&self, id: Id) -> f32 {
         self.scrolls.get(&id).map_or(0.0, |s| s.offset)
+    }
+
+    // Route the wheel over a fixed header or footer to its list while keeping the actual
+    // viewport (and the drag gesture) bounded by the list itself.
+    pub fn scroll_region(&mut self, list: Id, rect: Rect) {
+        self.next_hits.push(Hit { id: list, rect, full: rect, scroll: Some(Axis::Y), passive: true });
+    }
+
+    // Direct drag for compact lists without room for a scrollbar. A drag consumes the tap
+    // even when the pointer ends over the original row.
+    pub fn slide_list(&mut self, list: Id) {
+        let key = sub(list, 0xd4a6);
+        if self.input.pressed {
+            let offset = self.scroll_offset(list);
+            let start = self.press_at.filter(|&(x, y)| {
+                self.hot != Some(scrollbar_id(list)) && self.rect(list).is_some_and(|r| r.contains(x, y))
+            });
+            *self.memory::<Option<(f32, f32, bool)>>(key) = start.map(|(_, y)| (y, offset, false));
+        }
+        let state = *self.memory::<Option<(f32, f32, bool)>>(key);
+        if let (Some((start, offset, moved)), Some((_, y))) = (state, self.input.pointer) {
+            let dy = start - y;
+            if moved || dy.abs() > 5.0 {
+                self.scroll_to(list, offset + dy);
+                self.clicked = None;
+                self.active = None;
+                self.wheeled.insert(list, self.time);
+                *self.memory(key) = Some((start, offset, true));
+            }
+        }
+        if !self.input.down {
+            *self.memory::<Option<(f32, f32, bool)>>(key) = None;
+        }
     }
 
     // moves a scroll view's target by delta and lets it glide there, like the wheel does
@@ -621,6 +658,11 @@ impl Ui {
     // 0 to 1 and back as on flips, on the ios curve
     pub fn flag(&mut self, id: Id, on: bool, duration: f32) -> f32 {
         self.anim(id, if on { 1.0 } else { 0.0 }, duration, Curve::Ios)
+    }
+
+    // whether scroll views show a bar down their side
+    pub fn show_scroll_bars(&mut self, on: bool) {
+        self.engine.bars = on;
     }
 
     // scroll views drawn until this is cleared get room to scroll their end above whatever floats below y
@@ -736,6 +778,31 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn playlist_drag_consumes_click_and_leaves_the_page_alone() {
+        let mut ui = Ui::new();
+        let list = id("rail-scroll");
+        let page = id("home");
+        let item = id("rail-liked");
+        for id in [list, page] {
+            ui.scrolls.insert(id, Scroll { max: 500.0, ..Default::default() });
+        }
+        for (frame, y, down) in [(0, 60.0, true), (1, 48.0, true), (2, 46.0, false)] {
+            let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+            for (id, scroll) in [(page, Some(Axis::Y)), (list, Some(Axis::Y)), (item, None)] {
+                ui.hits.push(Hit { id, rect, full: rect, scroll, passive: scroll.is_some() });
+            }
+            ui.input.moved(20.0, y);
+            ui.pointer_button(down);
+            ui.begin(frame as f32 * 0.02, 0.02);
+            ui.slide_list(list);
+            assert!(!ui.clicked(item));
+            ui.end();
+        }
+        assert_eq!(ui.scroll_offset(list), 14.0);
+        assert_eq!(ui.scroll_offset(page), 0.0);
+    }
 
     #[test]
     fn typing_replaces_selected_text() {

@@ -14,7 +14,10 @@ mod renderer;
 mod runtime;
 mod scene;
 mod schedule;
+mod selection;
+pub(crate) use selection::Graphics;
 mod text;
+mod yuv;
 
 pub use blur::BlurQuality;
 #[allow(unused_imports)]
@@ -29,6 +32,7 @@ pub use runtime::{RuntimeShader, ShaderEffect};
 pub use scene::{Backdrop, BackdropBlur, Edge, Fill, Glow, GlowMode, GlyphAt, GlyphLook, Layer, Mask, Scene};
 #[allow(unused_imports)]
 pub use text::{Align, TextStyle, TextSystem, Weight};
+pub use yuv::YuvPlanes;
 pub(crate) use text::{Laid, INTER_BOLD};
 
 pub(crate) fn agsl_check(source: &str) -> Result<(), String> {
@@ -107,6 +111,7 @@ fn gpu_attempts(windows: bool, requested: Option<wgpu::Backends>, env_power: Opt
             GpuAttempt { backends: wgpu::Backends::DX12, power: pref, fallback: false },
             GpuAttempt { backends: wgpu::Backends::DX12, power: alt, fallback: false },
             GpuAttempt { backends: wgpu::Backends::VULKAN, power: pref, fallback: false },
+            GpuAttempt { backends: wgpu::Backends::GL, power: pref, fallback: false },
             GpuAttempt { backends: wgpu::Backends::DX12, power: wgpu::PowerPreference::None, fallback: true },
         ];
     }
@@ -171,6 +176,12 @@ impl Gpu {
         let requested = prefs.backends.or_else(|| wgpu::Backends::from_env().filter(|b| !b.is_empty()));
         let attempts = gpu_attempts(cfg!(target_os = "windows"), requested, wgpu::PowerPreference::from_env(), prefs.software);
         let mut last_err = String::from("No compatible graphics adapter found.");
+        // Explicit launch options take precedence over the saved adapter.
+        let mut selected = if requested.is_none() && !prefs.software && wgpu::PowerPreference::from_env().is_none() {
+            selection::saved()
+        } else {
+            String::new()
+        };
         for attempt in attempts {
             let instance = instance_with_display(attempt.backends, window.clone());
             let surface = match instance.create_surface(window.clone()) {
@@ -181,6 +192,19 @@ impl Gpu {
                     continue;
                 }
             };
+            if !selected.is_empty() && !attempt.fallback {
+                if let Some(adapter) = selection::preferred(&instance, &surface, attempt.backends, &selected) {
+                    selected.clear();
+                    let err_log = log.clone();
+                    match device_for(&adapter, Arc::new(move |msg| err_log(&msg))) {
+                        Ok((device, queue)) => {
+                            log(&format!("gpu ready (selected): {}", adapter.get_info().name));
+                            return Ok((Self { instance, adapter, device, queue }, surface));
+                        }
+                        Err(e) => log(&format!("Selected GPU failed, using automatic selection: {e}")),
+                    }
+                }
+            }
             let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: attempt.power,
                 force_fallback_adapter: attempt.fallback,
@@ -262,15 +286,18 @@ mod tests {
     #[test]
     fn windows_defaults_to_dx12_before_vulkan_and_warp_fallback() {
         let plan = gpu_attempts(true, None, None, false);
-        assert_eq!(plan.len(), 4);
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0].power, wgpu::PowerPreference::HighPerformance);
+        assert_eq!(plan[1].power, wgpu::PowerPreference::LowPower);
         assert_eq!(plan[0].backends, wgpu::Backends::DX12);
         assert!(!plan[0].fallback);
         assert!(!plan[0].backends.contains(wgpu::Backends::VULKAN));
         assert_eq!(plan[1].backends, wgpu::Backends::DX12);
         assert_eq!(plan[2].backends, wgpu::Backends::VULKAN);
         assert!(!plan[2].fallback);
-        assert_eq!(plan[3].backends, wgpu::Backends::DX12);
-        assert!(plan[3].fallback);
+        assert_eq!(plan[3].backends, wgpu::Backends::GL);
+        assert_eq!(plan[4].backends, wgpu::Backends::DX12);
+        assert!(plan[4].fallback);
     }
 
     #[test]

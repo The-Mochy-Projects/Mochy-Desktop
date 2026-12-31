@@ -554,9 +554,11 @@ impl TextSystem {
             width = width.max(run.line_w);
             height = height.max(run.line_top + run.line_height);
             let baseline = (run.line_y * scale).round() as i32;
+            // the line that ends in an ellipsis keeps the space it wrapped at, so it's pulled back in line with the ones above
+            let lead = if line > 0 && style.align == Align::Left { run.glyphs.iter().find(|g| !run.text[g.start..g.end].trim().is_empty()).map_or(0.0, |g| g.x) } else { 0.0 };
             for g in run.glyphs {
-                let physical = g.physical((0.0, 0.0), scale);
-                glyphs.push(PlacedGlyph { key: physical.cache_key, x: physical.x, y: physical.y + baseline, start: g.start, line, left: g.x, advance: g.w });
+                let physical = g.physical((-lead * scale, 0.0), scale);
+                glyphs.push(PlacedGlyph { key: physical.cache_key, x: physical.x, y: physical.y + baseline, start: g.start, line, left: g.x - lead, advance: g.w });
             }
         }
         Laid { glyphs, width, height }

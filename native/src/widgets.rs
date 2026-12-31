@@ -22,6 +22,11 @@ pub fn hover(ui: &mut Ui, me: Id) -> f32 {
     ui.anim(sub(me, 2), if on { 1.0 } else { 0.0 }, HOVER, Curve::Ease)
 }
 
+// 0 to 1 as something becomes the picked one, on a clock of its own so a hover or a press never runs into it
+pub fn picked(ui: &mut Ui, me: Id, on: bool) -> f32 {
+    ui.flag(sub(me, 0x91c), on, 0.26)
+}
+
 // a round icon button, dim at rest and white under the pointer with a faint disc behind it
 pub fn icon_button<'a>(ui: &mut Ui, me: Id, name: &'static str, glyph: (f32, f32), size: f32, rest: f32) -> El<'a> {
     let h = hover(ui, me);
@@ -131,6 +136,7 @@ pub struct TextFieldOpts<'a> {
     pub radius: f32,
     pub px: f32,
     pub icon_size: f32,
+    // a thin ring while it's typed in, only for a look that asks for one
     pub border: bool,
     pub tracking: f32,
     pub icon: Option<&'static str>,
@@ -151,7 +157,7 @@ impl<'a> Default for TextFieldOpts<'a> {
             radius: 20.0,
             px: 14.0,
             icon_size: 14.0,
-            border: true,
+            border: false,
             tracking: -0.02,
             icon: None,
             clearable: false,
@@ -182,7 +188,7 @@ pub fn text_field<'a>(ui: &mut Ui, me: Id, value: &mut String, opts: TextFieldOp
             (c.b + 0.04 * focus_t + 0.02 * h * (1.0 - focus_t)).min(1.0),
             (c.a + 0.05 * focus_t + 0.025 * h * (1.0 - focus_t)).min(1.0),
         ),
-        None => Color::WHITE.with_alpha(0.10 + 0.03 * h * (1.0 - focus_t) + 0.05 * focus_t),
+        None => Color::WHITE.with_alpha(0.10 + 0.03 * h * (1.0 - focus_t) + 0.06 * focus_t),
     };
     let caret_on = focused && ((ui.time() * 2.0) as i32 % 2 == 0);
     let content = if value.is_empty() {

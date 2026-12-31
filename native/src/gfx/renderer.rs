@@ -201,6 +201,8 @@ pub struct Renderer {
     split_passes: bool,
     pub last_stats: RenderStats,
     pub blur_quality: blur::BlurQuality,
+    pub efficient: bool,
+    yuv: Option<super::yuv::YuvConverter>,
 }
 
 impl Renderer {
@@ -234,7 +236,34 @@ impl Renderer {
             split_passes,
             last_stats: RenderStats::default(),
             blur_quality: blur::BlurQuality::default(),
+            efficient: false,
+            yuv: None,
         }
+    }
+
+    // an opaque black picture that video frames can be drawn into, by update_image_yuv on the gpu
+    // or by update_image_premul from rgba pixels
+    pub fn upload_video_image(&mut self, gpu: &Gpu, width: u32, height: u32) -> ImageId {
+        let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let tex = owned_texture(gpu, &self.pipes, width, height, LAYER_FORMAT, usage);
+        write_pixels(gpu, &tex.texture, 0, 0, width, height, 4, &[0, 0, 0, 255].repeat((width * height) as usize));
+        let slot = self.images.iter().position(Option::is_none).unwrap_or_else(|| {
+            self.images.push(None);
+            self.images.len() - 1
+        });
+        self.images[slot] = Some(tex);
+        ImageId(slot as u32)
+    }
+
+    // fills a picture from upload_video_image with a decoded yuv frame, converted, cropped from the
+    // middle and scaled on the gpu; false when the picture can't take it
+    pub fn update_image_yuv(&mut self, gpu: &Gpu, id: ImageId, planes: &super::YuvPlanes) -> bool {
+        let Some(Some(tex)) = self.images.get(id.0 as usize) else { return false };
+        if !tex.texture.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            return false;
+        }
+        let converter = self.yuv.get_or_insert_with(|| super::yuv::YuvConverter::new(gpu));
+        converter.convert(gpu, &tex.view, tex.width, tex.height, planes)
     }
 
     // premultiplied rgba8 pixels already prepared off-thread, uploaded straight with no main-thread copy
@@ -771,9 +800,11 @@ impl Renderer {
             return;
         }
         // rounded the way the blur cache rounds, at the coarsest resolution the blur reaches
-        let coarsest = self.blur_quality.finer(blur::glass_downscale(radius, false)) as f32;
+        // One downsampled pass pair at the lightest setting. Respect explicit higher quality.
+        let low = self.efficient && self.blur_quality == blur::BlurQuality::UltraLow;
+        let coarsest = self.blur_quality.finer(blur::glass_downscale(radius, low)) as f32;
         let max_radius = if radius > 0.5 { blur::quantize(radius / coarsest) * coarsest } else { 0.0 };
-        let plan = BandPlan::new(length, max_radius, ramp, false, self.blur_quality);
+        let plan = BandPlan::new(length, max_radius, ramp, low, self.blur_quality);
         let mask = b.mask.map(|m| scale_mask(m, scale));
         let along = |a: f32, z: f32| {
             if across {
@@ -1360,6 +1391,96 @@ pub(crate) fn present_needs_linear(format: wgpu::TextureFormat, color_space: wgp
 mod tests {
     use super::*;
     use crate::gfx::{Color, GlyphLook, GpuPrefs, TextStyle, Weight};
+
+    // an image's pixels as rgba8, for checking what was drawn into it
+    fn read_image(gpu: &Gpu, renderer: &Renderer, id: ImageId) -> Vec<u8> {
+        let tex = renderer.images[id.0 as usize].as_ref().unwrap();
+        let row = (tex.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * tex.height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(tex.height) } },
+            wgpu::Extent3d { width: tex.width, height: tex.height, depth_or_array_layers: 1 },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = Vec::new();
+        for y in 0..tex.height {
+            let start = (y * row) as usize;
+            out.extend_from_slice(&data[start..start + (tex.width * 4) as usize]);
+        }
+        out
+    }
+
+    #[test]
+    fn gpu_yuv_conversion_matches_the_cpu_colors_and_crop() {
+        let Ok(gpu) = Gpu::open_headless(&GpuPrefs::default()) else {
+            return;
+        };
+        let text = TextSystem::new();
+        let mut renderer = Renderer::new(&gpu, &text);
+        // a 16:9 picture whose top half is bright orange and bottom half dark blue, with a
+        // green stripe down the far left that the square crop should cut off
+        let (w, h) = (320u32, 180u32);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut y = vec![0u8; (w * h) as usize];
+        let mut u = vec![0u8; (cw * ch) as usize];
+        let mut v = vec![0u8; (cw * ch) as usize];
+        for row in 0..h {
+            for col in 0..w {
+                y[(row * w + col) as usize] = if col < 40 { 145 } else if row < h / 2 { 170 } else { 40 };
+            }
+        }
+        for row in 0..ch {
+            for col in 0..cw {
+                let i = (row * cw + col) as usize;
+                (u[i], v[i]) = if col < 20 { (54, 34) } else if row < ch / 2 { (60, 200) } else { (190, 110) };
+            }
+        }
+        let side = 64;
+        let id = renderer.upload_video_image(&gpu, side, side);
+        let planes = crate::gfx::YuvPlanes { width: w, height: h, chroma_width: cw, chroma_height: ch, y: &y, u: &u, v: &v };
+        assert!(renderer.update_image_yuv(&gpu, id, &planes));
+        let gpu_px = read_image(&gpu, &renderer, id);
+
+        let frame = rust_h264::decoder::Frame {
+            width: w,
+            height: h,
+            y: y.clone(),
+            u: u.clone(),
+            v: v.clone(),
+            pic_order_cnt: 0,
+            chroma_format: rust_h264::decoder::ChromaFormat::Yuv420,
+            bit_depth: 8,
+        };
+        let mut cpu_px = vec![0u8; (side * side * 4) as usize];
+        crate::video::YuvScaler::default().convert(&frame, side, side, &mut cpu_px);
+
+        // compare away from the color boundaries, where the two filters may round differently
+        for (row, col) in [(8, 8), (8, 56), (24, 32), (40, 32), (56, 8), (56, 56)] {
+            let i = ((row * side + col) * 4) as usize;
+            for c in 0..4 {
+                let (g, k) = (gpu_px[i + c] as i32, cpu_px[i + c] as i32);
+                assert!((g - k).abs() <= 2, "pixel ({row},{col}) channel {c}: gpu {g} cpu {k}");
+            }
+        }
+        // top is the orange half, so the picture isn't upside down, and the green stripe is cropped away
+        let top = &gpu_px[((8 * side + 32) * 4) as usize..][..3];
+        let bottom = &gpu_px[((56 * side + 32) * 4) as usize..][..3];
+        assert!(top[0] > 200 && top[2] < 60, "top {top:?}");
+        assert!(bottom[2] > bottom[0], "bottom {bottom:?}");
+        let left = &gpu_px[((8 * side) * 4) as usize..][..3];
+        assert!(left.iter().zip(top).all(|(a, b)| (*a as i32 - *b as i32).abs() <= 2), "left edge {left:?} should match the orange {top:?}, not the cropped stripe");
+    }
 
     #[test]
     fn atlas_reset_does_not_bleed_into_scaled_glyphs() {

@@ -12,6 +12,12 @@ const PIXEL_STEP: f32 = 32.0;
 const IDLE_AGE: Duration = Duration::from_secs(30);
 const LOADING_TTL: Duration = Duration::from_secs(45);
 const FAILED_TTL: Duration = Duration::from_secs(60);
+// a cover that couldn't be had is asked for again this soon while something still wants to show it
+const RETRY_AFTER: Duration = Duration::from_secs(8);
+// how long a cover takes to fade in once it's here
+const FADE: Duration = Duration::from_millis(320);
+// wider than this is the hero's own copy, which always fades in over its blurred one
+const HERO_PX: u32 = 1024;
 const SWEEP_EVERY: Duration = Duration::from_secs(2);
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 const MAX_IMAGE_DIM: u32 = 2048;
@@ -113,6 +119,10 @@ pub struct Images {
     glares: HashMap<u64, f32>,
     ready_bytes: usize,
     last_sweep: Option<Instant>,
+    // when the last two frames ended, since whatever was used after the older one is on screen however long ago that was
+    frame_ends: [Option<Instant>; 2],
+    // covers that landed a moment ago
+    landed: Vec<(ImageId, Instant)>,
 }
 
 impl Images {
@@ -165,8 +175,9 @@ impl Images {
                 *used = Instant::now();
                 Some((*id, *width, *height))
             }
-            Some(_) => None,
-            None => {
+            Some(Slot::Failed { at }) if at.elapsed() < RETRY_AFTER => None,
+            Some(Slot::Loading { .. }) => None,
+            _ => {
                 self.slots.insert(key, Slot::Loading { at: Instant::now() });
                 let fetch_url = if kind.fit() { url.to_string() } else { sized_cover(url, pw.max(ph).max(96)) };
                 backend.image(format!("{}{pw}x{ph} {url}", kind.tag()), fetch_url, pw, ph, kind.blur(), kind.fit());
@@ -198,17 +209,29 @@ impl Images {
         self.ready_bytes > 0
     }
 
-    pub fn accept(&mut self, gpu: &Gpu, renderer: &mut Renderer, key: String, pixels: Option<Pixels>) {
-        let Some((dims, url)) = key.split_once(' ') else { return };
+    fn reply_key(key: &str) -> Option<CacheKey> {
+        let (dims, url) = key.split_once(' ')?;
         let (kind, dims) = match (dims.strip_prefix('s'), dims.strip_prefix('h'), dims.strip_prefix('f')) {
             (Some(rest), _, _) => (Copy::Soft, rest),
             (_, Some(rest), _) => (Copy::Haze, rest),
             (_, _, Some(rest)) => (Copy::Fit, rest),
             _ => (Copy::Sharp, dims),
         };
-        let Some((w, h)) = dims.split_once('x') else { return };
-        let (Ok(pw), Ok(ph)) = (w.parse::<u32>(), h.parse::<u32>()) else { return };
-        let cache = cache_key(pw, ph, kind, url);
+        let (w, h) = dims.split_once('x')?;
+        Some(cache_key(w.parse().ok()?, h.parse().ok()?, kind, url))
+    }
+
+    // A bitmap dropped before upload must be eligible for a retry on the next visible frame.
+    pub fn discard_pending(&mut self, key: &str) {
+        if let Some(cache) = Self::reply_key(key) {
+            if matches!(self.slots.get(&cache), Some(Slot::Loading { .. })) {
+                self.slots.remove(&cache);
+            }
+        }
+    }
+
+    pub fn accept(&mut self, gpu: &Gpu, renderer: &mut Renderer, key: String, pixels: Option<Pixels>) {
+        let Some(cache) = Self::reply_key(&key) else { return };
         let now = Instant::now();
         let slot = match pixels {
             Some(p) => {
@@ -226,7 +249,11 @@ impl Images {
                 }
                 let bytes = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(4);
                 self.ready_bytes = self.ready_bytes.saturating_add(bytes);
-                Slot::Ready { id: renderer.upload_image_premul(gpu, p.width, p.height, &p.rgba), width: p.width, height: p.height, bytes, used: now }
+                let id = renderer.upload_image_premul(gpu, p.width, p.height, &p.rgba);
+                if self.is_new(&cache) {
+                    self.landed.push((id, now));
+                }
+                Slot::Ready { id, width: p.width, height: p.height, bytes, used: now }
             }
             None => Slot::Failed { at: now },
         };
@@ -236,8 +263,30 @@ impl Images {
         }
     }
 
+    // a sharper copy of a cover that's already showing takes its place at once, anything else fades in
+    fn is_new(&self, key: &CacheKey) -> bool {
+        let is_hero = key.pw >= HERO_PX && key.pw > key.ph;
+        is_hero || !self.slots.iter().any(|(other, slot)| other.url_hash == key.url_hash && other.kind == Copy::Sharp && matches!(slot, Slot::Ready { .. }))
+    }
+
+    pub fn is_fading(&self) -> bool {
+        self.landed.iter().any(|(_, at)| at.elapsed() < FADE)
+    }
+
+    // how far in each cover that just landed is, for the scene to draw it that strong
+    pub fn fades(&mut self) -> Vec<(ImageId, f32)> {
+        self.landed.retain(|(_, at)| at.elapsed() < FADE);
+        self.landed.iter().map(|(id, at)| (*id, 1.0 - (1.0 - at.elapsed().as_secs_f32() / FADE.as_secs_f32()).clamp(0.0, 1.0).powi(3))).collect()
+    }
+
     pub fn end_frame(&mut self, renderer: &mut Renderer) {
+        self.frame_ends = [self.frame_ends[1], Some(Instant::now())];
         let _ = self.sweep(renderer);
+    }
+
+    // whether the last frame drew it, and nothing on screen is let go just because the window has been still for a while
+    fn is_showing(seen_from: Option<Instant>, used: Instant) -> bool {
+        seen_from.is_some_and(|from| used >= from)
     }
 
     // sweeps old cover textures on timers as well as after frames so idle views release vram
@@ -248,9 +297,10 @@ impl Images {
         }
         self.last_sweep = Some(now);
         let before = self.ready_bytes;
+        let seen_from = self.frame_ends[0];
         let ready_bytes = &mut self.ready_bytes;
         self.slots.retain(|_, slot| match slot {
-            Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= IDLE_AGE => {
+            Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= IDLE_AGE && !Self::is_showing(seen_from, *used) => {
                 *ready_bytes = ready_bytes.saturating_sub(*bytes);
                 renderer.remove_image(*id);
                 false
@@ -265,7 +315,7 @@ impl Images {
                 .slots
                 .iter()
                 .filter_map(|(k, s)| match s {
-                    Slot::Ready { used, .. } if now.saturating_duration_since(*used) >= SWEEP_EVERY => Some((*used, *k)),
+                    Slot::Ready { used, .. } if now.saturating_duration_since(*used) >= SWEEP_EVERY && !Self::is_showing(seen_from, *used) => Some((*used, *k)),
                     _ => None,
                 })
                 .collect();
@@ -287,9 +337,10 @@ impl Images {
     pub fn trim_offscreen(&mut self, renderer: &mut Renderer, keep_recent: Duration) -> bool {
         let now = Instant::now();
         let before = self.ready_bytes;
+        let seen_from = self.frame_ends[0];
         let ready_bytes = &mut self.ready_bytes;
         self.slots.retain(|_, slot| match slot {
-            Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= keep_recent => {
+            Slot::Ready { id, bytes, used, .. } if now.saturating_duration_since(*used) >= keep_recent && !Self::is_showing(seen_from, *used) => {
                 *ready_bytes = ready_bytes.saturating_sub(*bytes);
                 renderer.remove_image(*id);
                 false
@@ -470,6 +521,15 @@ fn darken(r: f32, g: f32, b: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_uploads_can_be_requested_again() {
+        let mut images = Images::default();
+        let cache = cache_key(96, 64, Copy::Fit, "local cover.png");
+        images.slots.insert(cache, Slot::Loading { at: Instant::now() });
+        images.discard_pending("f96x64 local cover.png");
+        assert_eq!(images.loading(), 0);
+    }
 
     #[test]
     fn covers_are_asked_for_at_the_size_they_draw() {

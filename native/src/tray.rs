@@ -225,6 +225,16 @@ impl Tray for MochyTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
+                label: crate::i18n::tr_str("Settings").into(),
+                icon_name: "preferences-system-symbolic".into(),
+                enabled: self.snapshot.can_control,
+                activate: Box::new(|this: &mut Self| this.send(TrayCommand::Settings)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
                 label: crate::i18n::tr_str("Quit").into(),
                 icon_name: "application-exit-symbolic".into(),
                 activate: Box::new(|this: &mut Self| this.send(TrayCommand::Quit)),

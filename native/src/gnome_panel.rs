@@ -88,6 +88,12 @@ fn desktop_env_is_gnome() -> bool {
     false
 }
 
+pub(crate) fn disable_after_removal() {
+    if is_gnome_session() && query_extension_active() {
+        disable_extension_with_gsettings_fallback();
+    }
+}
+
 fn run_sync(mode: SyncMode) -> PanelUpdate {
     if !is_gnome_session() {
         return PanelUpdate {

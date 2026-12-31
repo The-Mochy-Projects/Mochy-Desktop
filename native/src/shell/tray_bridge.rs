@@ -3,10 +3,14 @@
 use super::{settings_prefs, Shell, WindowRequest};
 #[cfg(target_os = "linux")]
 use crate::gnome_panel::{GnomePanel, SyncMode};
+#[cfg(target_os = "macos")]
+use crate::tray_types::MacAction;
 use crate::tray::{TrayCommand, TrayService, TraySnapshot};
 
 pub(crate) struct TrayState {
     service: Option<TrayService>,
+    #[cfg(target_os = "macos")]
+    pending_menu: Vec<MacAction>,
     #[cfg(target_os = "linux")]
     gnome_panel: GnomePanel,
     #[cfg(target_os = "linux")]
@@ -24,6 +28,8 @@ impl Default for TrayState {
     fn default() -> Self {
         Self {
             service: None,
+            #[cfg(target_os = "macos")]
+            pending_menu: Vec::new(),
             #[cfg(target_os = "linux")]
             gnome_panel: GnomePanel::new(),
             #[cfg(target_os = "linux")]
@@ -49,7 +55,10 @@ impl Shell {
 
     // closing only hides the window when the setting is on and a tray icon is actually there to bring it back
     pub fn should_close_to_tray(&self) -> bool {
-        settings_prefs::close_to_tray_enabled(&self.settings) && self.tray.service.as_ref().is_some_and(TrayService::is_online)
+        let available = self.tray.service.as_ref().is_some_and(TrayService::is_online);
+        #[cfg(target_os = "linux")]
+        let available = available || self.tray.panel_extension_active;
+        settings_prefs::close_to_tray_enabled(&self.settings) && available
     }
 
     pub fn take_tray_activation_token(&mut self) -> Option<String> {
@@ -114,10 +123,67 @@ impl Shell {
                 TrayCommand::HideWindow => self.window_request = Some(WindowRequest::Hide),
                 TrayCommand::ToggleWindow(token) => self.window_request = Some(toggle_window_request(&mut self.tray, token)),
                 TrayCommand::Quit => self.window_request = Some(WindowRequest::Quit),
+                #[cfg(target_os = "macos")]
+                TrayCommand::Mac(action) => {
+                    self.tray.pending_menu.push(action);
+                    if !self.tray.window_visible {
+                        self.window_request = Some(WindowRequest::Show);
+                    }
+                }
                 _ if self.profiles.gate => {}
+                TrayCommand::Settings => {
+                    self.open_settings(None, None);
+                    self.window_request = Some(WindowRequest::Show);
+                }
                 TrayCommand::PlayPause => self.toggle_play(),
                 TrayCommand::Next => self.next(),
                 TrayCommand::Previous => self.previous(),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn apply_mac_menu(&mut self, ui: &mut crate::ui::Ui) {
+        use MacAction::*;
+        for action in std::mem::take(&mut self.tray.pending_menu) {
+            match action {
+                Cut => ui.input.cut = true,
+                Copy => ui.input.copy = true,
+                Paste => ui.input.paste = true,
+                SelectAll => ui.input.select_all = true,
+                Help => crate::system::open_outside("https://github.com/ryukeicii/Mochy-Desktop#readme"),
+                Report => crate::system::open_outside("https://github.com/ryukeicii/Mochy-Desktop/issues"),
+                _ if self.profiles.gate || self.alert.is_some() || self.playlist_form.is_open() => {}
+                Import => self.open_settings(Some("import"), None),
+                _ => {
+                    ui.blur();
+                    self.sheet.close();
+                    self.lyrics_menu = None;
+                    if self.settings_ui.open {
+                        self.settings_ui.close(&self.backend);
+                    }
+                    if action == Player {
+                        self.shortcut("p", true, false);
+                        continue;
+                    }
+                    self.full_open = false;
+                    if action == Sidebar {
+                        self.sidebar_open = !self.sidebar_open;
+                        continue;
+                    }
+                    self.close_route();
+                    self.close_artist();
+                    self.tab = match action {
+                        Home => super::Tab::Home,
+                        Local => super::Tab::Local,
+                        Library => super::Tab::Library,
+                        Search => {
+                            self.focus_search = true;
+                            super::Tab::Search
+                        }
+                        _ => unreachable!(),
+                    };
+                }
             }
         }
     }
@@ -159,6 +225,9 @@ impl Shell {
             hide_icon: self.tray.panel_extension_active,
             #[cfg(windows)]
             hide_icon: false,
+            // A hidden window must always have a way back, even if preferences change remotely.
+            #[cfg(target_os = "macos")]
+            hide_icon: self.tray.window_visible && !settings_prefs::menu_bar_enabled(&self.settings),
         }
     }
 }

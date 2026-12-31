@@ -1,6 +1,6 @@
 // the home page, a full bleed hero carousel and then youtube music's own home shelves over the ambient wash
 
-use super::artwork::CoverStyle;
+use super::drawn_cover::Drawn;
 use super::hero::{Hero, HeroAction, Personal};
 use super::sections::{self, Look, Own, Row};
 use super::shelves::{self, Frame};
@@ -124,7 +124,7 @@ impl Home {
     }
 
     // updates the hero carousel cards, transitions, gacha spin, and swipe/click input
-    pub fn update_hero(&mut self, ui: &mut Ui, current: Option<&SongItem>, playing: bool, time: f32) -> HeroAction {
+    pub fn update_hero(&mut self, ui: &mut Ui, current: Option<&SongItem>, playing: bool, time: f32, auto_turn: bool) -> HeroAction {
         let page = match &self.feed {
             Feed::Ready(p) => Some(p),
             _ => None,
@@ -136,7 +136,7 @@ impl Home {
         self.hero.sync(page, current, personal, time);
         self.hero.measure(ui);
         let scroll_p = (ui.scroll_offset(id("home")) / self.hero.height()).clamp(0.0, 1.0);
-        self.hero.update(ui, current, playing, scroll_p, time)
+        self.hero.update(ui, current, playing, scroll_p, time, auto_turn)
     }
 
     // the moving colour wash behind the page while it loads, and once the feed is in the page under the hero stays black
@@ -278,7 +278,7 @@ fn playlist_card(summary: &PlaylistSummary) -> PlaylistItem {
         .cover
         .as_deref()
         .map(str::trim)
-        .filter(|c| !c.is_empty() && CoverStyle::from_key(c).is_none())
+        .filter(|c| !c.is_empty() && Drawn::from_key(c).is_none())
         .map(str::to_string);
     PlaylistItem {
         id: summary.id.clone(),
@@ -324,6 +324,8 @@ mod tests {
             recap: MonthRecap { month_label: "NOVEMBER".into(), plays: 5, minutes: 15, top_songs: vec![TopSongEntry { song: song("m1"), plays: 5 }], top_artists: vec![] },
             device_playlists: vec![],
             lyrics_offsets: std::collections::HashMap::new(),
+            plays: std::collections::HashMap::new(),
+            listened_minutes: 0,
         };
         let feed = vec![FeedSection { title: "Quick picks".into(), label: None, thumbnail: None, more_browse_id: None, more_params: None, items: vec![YTItem::Song(song("y1"))] }];
         let rows = arrange_rows(&feed, Some(&snap), &Recommended::default());

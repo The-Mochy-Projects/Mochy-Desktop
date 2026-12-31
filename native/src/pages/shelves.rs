@@ -1,9 +1,10 @@
 // home shelves with a title and chevron on top, then videos wide, songs as a three row list, playlists tall and the rest as covers
 
-use super::artwork::{self, Art, CoverStyle};
+use super::artwork::{self, Art};
+use super::drawn_cover::Drawn;
 use super::sections::Look;
-use super::Covers;
-use crate::backend::LOCAL_LIKED_ID;
+use super::{Covers, Opened};
+use crate::backend::{CollectionId, LOCAL_LIKED_ID};
 use crate::gfx::Color;
 use crate::ui::{col, div, icon, id_at, id_pair, image, row, sub, text, text_raw, El, Num, States, Style, Ui};
 use mochy_core::library::{LibrarySnapshot, PlaylistSummary};
@@ -66,7 +67,7 @@ fn kind(section: &FeedSection) -> Kind<'_> {
     Kind::Covers
 }
 
-fn is_video(song: &SongItem) -> bool {
+pub(super) fn is_video(song: &SongItem) -> bool {
     song.music_video_type.as_deref().is_some_and(|t| VIDEO_TYPES.contains(&t))
 }
 
@@ -97,7 +98,7 @@ pub(super) struct Sizes {
     pub art: f32,
     card: f32,
     words: f32,
-    head: f32,
+    pub head: f32,
     label: f32,
     wide: (f32, f32),
     tall: (f32, f32),
@@ -221,21 +222,24 @@ fn shelf_row<'a>(index: usize, frame: &Frame) -> El<'a> {
 }
 
 // the label and title with a chevron as one pill shaped line that lights up under the pointer when it opens more, and the seed's cover beside them when there is one
-fn header<'a>(ui: &mut Ui, covers: &mut Covers<'_>, section: &'a FeedSection, index: usize, frame: &Frame) -> El<'a> {
+pub(super) fn header<'a>(ui: &mut Ui, covers: &mut Covers<'_>, section: &'a FeedSection, index: usize, frame: &Frame) -> El<'a> {
     let me = id_at("shelf head", index);
-    let more = section.more_browse_id.is_some();
+    let leads_to = section.more_browse_id.as_deref().filter(|b| b.starts_with("UC") || b.starts_with("VL") || *b == GENRE_PAGE);
+    let more = leads_to.is_some();
     let shelf = ui.part("shelf", None, States::NONE);
     let style = ui.style(Some(&shelf), "shelf-head", more.then_some(me), States::NONE);
     let title = ui.style(Some(&style), "shelf-title", None, States::HOVER.when(more && ui.hovered(me)));
     let small = ui.style(Some(&style), "shelf-text", None, States::NONE);
     // artist channels show round like everywhere else, songs keep a soft square
     let round = section.more_browse_id.as_deref().is_some_and(|b| b.starts_with("UC"));
-    // artist rows open the artist and genre rows open the genre, other shelves' more pages can't be shown yet
-    if let (true, Some(browse_id)) = (ui.clicked(me), section.more_browse_id.as_ref()) {
+    // artist rows open the artist, genre rows the genre and an artist's songs their playlist, the rest have no page yet and so no chevron
+    if let (true, Some(browse_id)) = (ui.clicked(me), leads_to.map(str::to_string)) {
         if round {
-            covers.artist = Some((browse_id.clone(), section.title.clone()));
-        } else if browse_id == GENRE_PAGE {
-            covers.category = Some((browse_id.clone(), section.more_params.clone(), section.title.clone()));
+            covers.artist = Some((browse_id, section.title.clone()));
+        } else if let Some(list) = browse_id.strip_prefix("VL") {
+            covers.opened = Some(Opened { id: CollectionId::Playlist(list.to_string()), title: section.title.clone(), cover: None });
+        } else {
+            covers.category = Some((browse_id, section.more_params.clone(), section.title.clone()));
         }
     }
     let seed = section.thumbnail.as_deref().and_then(|url| covers.get(url, HEADER_COVER, HEADER_COVER));
@@ -273,9 +277,9 @@ fn card_art<'a>(item: &'a YTItem, library: Option<&'a LibrarySnapshot>) -> Art<'
 
 fn local_playlist_art(summary: &PlaylistSummary) -> Art<'_> {
     if let Some(raw) = summary.cover.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        return match CoverStyle::from_key(raw) {
-            Some(style) => Art::Generated {
-                style,
+        return match Drawn::from_key(raw) {
+            Some(drawn) => Art::Generated {
+                drawn,
                 title: &summary.name,
                 seed: &summary.id,
                 artwork: summary.covers.iter().map(String::as_str).find(|c| !c.is_empty()),

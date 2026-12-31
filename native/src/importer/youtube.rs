@@ -66,8 +66,7 @@ fn sync_line(syncing: &Syncing, last: i64) -> String {
         Syncing::Running => tr_str("Syncing…").into(),
         Syncing::Failed(message) => tr(message.clone().into()).into_owned(),
         Syncing::Done(moved) => moved_line(moved),
-        Syncing::Idle if last == 0 => tr_str("Not synced yet").into(),
-        Syncing::Idle => last_synced(now_ms() - last),
+        Syncing::Idle => last_synced(last),
     }
 }
 
@@ -87,7 +86,15 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
 }
 
-fn last_synced(ago: i64) -> String {
+// how long ago the last sync was, in words
+pub(crate) fn last_synced(last: i64) -> String {
+    if last == 0 {
+        return tr_str("Not synced yet").into();
+    }
+    synced_ago(now_ms() - last)
+}
+
+fn synced_ago(ago: i64) -> String {
     let minutes = ago / MINUTE;
     match minutes {
         ..=0 => tr_str("Last synced just now").into(),
@@ -103,10 +110,10 @@ mod tests {
 
     #[test]
     fn the_last_sync_is_told_in_the_biggest_unit() {
-        assert_eq!(last_synced(20_000), "Last synced just now");
-        assert_eq!(last_synced(MINUTE), "Last synced 1 minute ago");
-        assert_eq!(last_synced(150 * MINUTE), "Last synced 2 hours ago");
-        assert_eq!(last_synced(72 * 60 * MINUTE), "Last synced 3 days ago");
+        assert_eq!(synced_ago(20_000), "Last synced just now");
+        assert_eq!(synced_ago(MINUTE), "Last synced 1 minute ago");
+        assert_eq!(synced_ago(150 * MINUTE), "Last synced 2 hours ago");
+        assert_eq!(synced_ago(72 * 60 * MINUTE), "Last synced 3 days ago");
     }
 
     #[test]

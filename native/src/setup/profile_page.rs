@@ -109,7 +109,7 @@ impl ProfilePage {
     }
 
     pub(super) fn draw<'a>(&mut self, ui: &mut Ui) -> El<'a> {
-        let opts = TextFieldOpts { max_len: LONGEST_NAME, font_size: 31.0, height: FIELD_HEIGHT, radius: FIELD_HEIGHT * 0.5, px: 36.0, border: false, bg: Some(FIELD), ..TextFieldOpts::default() };
+        let opts = TextFieldOpts { max_len: LONGEST_NAME, font_size: 31.0, height: FIELD_HEIGHT, radius: FIELD_HEIGHT * 0.5, px: 36.0, bg: Some(FIELD), ..TextFieldOpts::default() };
         let (field, _, _) = text_field(ui, id(NAME), &mut self.name, opts);
         let note = self.is_unreadable.then(|| text("Couldn't open that picture. Try a PNG, JPEG, or WebP image.", font(22.0, Color::hex(0xff6b6b))));
         page()

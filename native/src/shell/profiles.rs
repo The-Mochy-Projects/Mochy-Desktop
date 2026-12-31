@@ -1,6 +1,6 @@
 // profiles, the who's listening screen when the app opens with more than one person or a passcode, the passcode pad, and the profiles page in settings
 
-use super::settings::{action_pill, card_group, page_title, row_divider, section_title};
+use super::settings::{action_pill, card_group, row_divider, section_title};
 use super::settings_prefs::{
     animations_enabled, ensure_profile_card_meta, profile_avatar_path, profile_card_number, profile_joined_label, profile_name, set_pref,
 };
@@ -585,7 +585,7 @@ impl Shell {
     }
 
     // picking the open profile just goes in, another one restarts the app as it, and a passcode is asked for first either way
-    fn choose_profile(&mut self, id: String) {
+    pub(super) fn choose_profile(&mut self, id: String) {
         let Some(p) = self.profiles.registry.profiles.iter().find(|p| p.id == id).cloned() else { return };
         let then = if p.id == self.profiles.registry.active { Then::Enter } else { Then::Switch };
         if p.locked() {
@@ -633,7 +633,7 @@ fn chrono_now() -> i64 {
 }
 
 // a round badge with the first letter, tinted the profile's colour
-fn avatar<'a>(p: &Profile, size: f32) -> El<'a> {
+pub(super) fn avatar<'a>(p: &Profile, size: f32) -> El<'a> {
     let tint = if p.tint == 0 { Color::hex(0x8e8e93) } else { Color::hex(p.tint) };
     let letter: String = p.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
     row()
@@ -1022,7 +1022,7 @@ pub(super) fn settings_page<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
 
     col()
         .w_full()
-        .child(page_title("Profiles"))
+        .child(super::settings_parts::head(super::settings_prefs::Category::Profiles))
         .child(showcase)
         .child(list)
         .child(section_title("You"))

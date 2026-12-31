@@ -1,9 +1,10 @@
 // the sheet every menu shares, the phone's song menu look (YouTubeSongMenu.kt), big cards up top and groups of rows under, rising from the button or pointer that opened it
 
-use super::settings_prefs::{animated_covers_enabled, canvas_high_quality, high_quality_stream, pref_bool, set_pref, yt_video_enabled};
+use super::settings_prefs::{animated_covers_enabled, canvas_high_quality, download_wish, pref_bool, set_pref, yt_video_enabled};
 use super::Shell;
 use crate::backend::{CollectionId, PlaylistEdit, LOCAL_LIKED_ID};
 use crate::gfx::{Color, Rect, Scene, TextSystem};
+use crate::pages::sorting::Place;
 use crate::pages::Opened;
 use crate::theme::{bold, font, MENU, MENU_LIT, MENU_TILE, TEXT, TEXT_SECONDARY};
 use crate::ui::{col, div, icon, id, id_at, row, text, El, Id, Ui};
@@ -54,6 +55,8 @@ enum Act {
     Delete,
     SongDetails,
     ToggleYtVideo,
+    HideVideo,
+    UnhideVideos,
     ToggleHqCovers,
     SleepTimer,
     Output,
@@ -68,6 +71,8 @@ enum Act {
     Speed,
     Translation,
     PlayFrom,
+    RemoveDownload,
+    FindLyrics,
 }
 
 // one card or row, what it does, its icon and its words
@@ -93,6 +98,17 @@ pub(super) enum Page {
     PlayFrom,
     // the app's own pages, for looks whose rail is away
     Pages,
+    // the order of one of the lists
+    Sort(Place),
+    // you, settings and the other profiles
+    Profile,
+}
+
+impl Page {
+    // the ones that aren't about a song or a list of them
+    fn is_plain(self) -> bool {
+        matches!(self, Page::Pages | Page::Sort(_) | Page::Profile)
+    }
 }
 
 // what to do with a list of songs once they're here
@@ -181,12 +197,17 @@ pub(super) fn open(shell: &mut Shell, target: Target, anchor: Id, at: Option<(f3
 
 // the list of pages under the bar's own page button, which puts it away again
 pub(super) fn open_pages(shell: &mut Shell, anchor: Id) {
+    open_plain(shell, Page::Pages, anchor);
+}
+
+// opens one of the menus that isn't about a song under its button, and a second press puts it away
+pub(super) fn open_plain(shell: &mut Shell, page: Page, anchor: Id) {
     let s = &mut shell.sheet;
-    if s.shows_pages() {
+    if s.open && s.page == page && s.anchor == anchor {
         s.open = false;
         return;
     }
-    (s.open, s.page, s.return_to_actions, s.anchor, s.at) = (true, Page::Pages, false, anchor, None);
+    (s.open, s.page, s.return_to_actions, s.anchor, s.at) = (true, page, false, anchor, None);
 }
 
 // opens song details right over the title and artist text in the same menu panel style
@@ -314,6 +335,16 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                         defaults.insert(0, Item(Act::PlayFrom, "swap", "Switch provider"));
                     }
                 }
+                // the video over the cover can be put away for this song, a cover or a stage someone else
+                // filmed that slipped through
+                if let Some(at) = defaults.iter().position(|item| item.0 == Act::ToggleYtVideo) {
+                    if shell.has_hidden_videos() {
+                        defaults.insert(at + 1, Item(Act::UnhideVideos, "play", "Show hidden videos again"));
+                    }
+                    if shell.showing_video_id().is_some() {
+                        defaults.insert(at + 1, Item(Act::HideVideo, "close", "Don't show this video"));
+                    }
+                }
                 let extra = defaults.into_iter().filter(|item| !themed.iter().any(|theme| theme.0 == item.0)).collect();
                 if !themed.is_empty() {
                     groups.push(themed);
@@ -322,6 +353,15 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
             }
             if !crate::system::MOBILE {
                 groups.push(vec![Item(Act::ImportLyrics, "lyrics", "Import lyrics")]);
+            }
+            // a song that's saved here is played and queued from its own copy, and can be let go again
+            let saved = shell.backend.downloads.holds(song);
+            if let Some(has_lyrics) = saved {
+                let mut own = vec![Item(Act::RemoveDownload, "close", "Remove download")];
+                if !has_lyrics {
+                    own.insert(0, Item(Act::FindLyrics, "lyrics", "Look for its lyrics again"));
+                }
+                groups.push(own);
             }
             let mut take_out = Vec::new();
             if playlist.is_some() {
@@ -338,7 +378,8 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                 Some(s) if s.starts_with("link:") => "Copy to this computer",
                 _ => "Download",
             };
-            ([Item(Act::Download, "download", download), Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
+            let first = if saved.is_some() { Item(Act::Play, "play", "Play") } else { Item(Act::Download, "download", download) };
+            ([first, Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
         }
         Target::Album(album) => {
             let mut more = vec![Item(Act::Share, "share", "Share")];
@@ -402,13 +443,15 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
         shell.sheet.open = false;
         return;
     }
-    if shell.sheet.page == Page::Pages {
-        super::pages_menu::clicks(shell, ui);
-        return;
+    match shell.sheet.page {
+        Page::Pages => return super::pages_menu::clicks(shell, ui),
+        Page::Sort(place) => return super::sort_menu::clicks(shell, ui, place),
+        Page::Profile => return super::profile_menu::clicks(shell, ui),
+        _ => {}
     }
     let Some(target) = shell.sheet.target.clone() else { return };
     match shell.sheet.page {
-        Page::Pages => {}
+        Page::Pages | Page::Sort(_) | Page::Profile => {}
         Page::Actions => action_clicks(shell, ui, target),
         Page::Playlists => playlist_clicks(shell, ui, target),
         Page::Delete => delete_clicks(shell, ui, target),
@@ -450,6 +493,16 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         }
         shell.sheet.return_to_actions = true;
         shell.sheet.page = page;
+        return;
+    }
+    // putting the video away or bringing hidden ones back closes the menu, so the cover is seen coming back
+    if matches!(act, Act::HideVideo | Act::UnhideVideos) {
+        shell.sheet.close();
+        if act == Act::HideVideo {
+            shell.hide_video();
+        } else {
+            shell.unhide_videos();
+        }
         return;
     }
     // these keep the sheet open while flipping a player toggle in place
@@ -506,6 +559,12 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
                 shell.snapshot_search(&query);
             }
         }
+        (Act::RemoveDownload, Target::Song { song, .. }) => shell.backend.remove_download(song.id.clone(), false),
+        (Act::FindLyrics, Target::Song { song, .. }) => {
+            shell.backend.retry_download_lyrics(Some(song.id.clone()));
+            shell.toast("Looking for missing lyrics…".into());
+        }
+        (Act::Play, Target::Song { song, .. }) => shell.pick(song.clone()),
         (Act::ImportLyrics, Target::Song { song, .. }) => shell.backend.import_lyrics(song.clone()),
         (Act::Download, Target::Song { song, .. }) => match song.source.as_deref() {
             Some(s) if s.starts_with("link:") => {
@@ -514,8 +573,8 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
             }
             Some("local") | Some(crate::downloads::SOURCE) => shell.toast("This song is already on this computer.".into()),
             _ if crate::downloads::supported(song) => {
-                shell.backend.download_song(song.clone(), high_quality_stream(&shell.settings));
-                shell.show_downloads();
+                shell.backend.download_song(song.clone(), download_wish(&shell.settings));
+                shell.toast("Downloading. You'll find it in your library, under Downloads.".into());
             }
             _ => shell.toast("This source doesn't support offline downloads.".into()),
         },
@@ -756,7 +815,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     }
     let page = shell.sheet.page;
     let target = shell.sheet.target.clone();
-    if target.is_none() && page != Page::Pages {
+    if target.is_none() && !page.is_plain() {
         return;
     }
     let show_back = shell.sheet.return_to_actions;
@@ -766,12 +825,16 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let width = match page {
         Page::Actions | Page::Playlists | Page::Delete => WIDTH,
         Page::Pages => super::pages_menu::WIDTH,
+        Page::Sort(_) => super::sort_menu::WIDTH,
+        Page::Profile => super::profile_menu::WIDTH,
         Page::SongDetails | Page::AboutSource | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation | Page::PlayFrom => 320.0,
         Page::AboutSong | Page::StreamInfo => 360.0,
     }
     .min((w - 32.0).max(260.0));
     let (body, ph) = match page {
         Page::Pages => super::pages_menu::build(shell, ui),
+        Page::Sort(place) => super::sort_menu::build(shell, ui, place),
+        Page::Profile => super::profile_menu::build(shell, ui),
         Page::Actions => target.as_ref().map_or((Vec::new(), 120.0), |target| actions(shell, ui, target)),
         Page::Playlists => target.as_ref().map_or((Vec::new(), 120.0), |target| playlists(shell, ui, target)),
         Page::Delete => target.as_ref().map_or((Vec::new(), 120.0), |target| confirm_delete(ui, target)),
@@ -992,7 +1055,7 @@ fn card<'a>(ui: &mut Ui, Item(act, glyph, name): Item) -> El<'a> {
 fn menu_row<'a>(shell: &Shell, ui: &mut Ui, Item(act, glyph, name): Item) -> El<'a> {
     let me = act_id(act);
     let lit = hover(ui, me);
-    let tint = if matches!(act, Act::Delete) { DANGER } else { *TEXT };
+    let tint = if matches!(act, Act::Delete | Act::RemoveDownload) { DANGER } else { *TEXT };
     let badge: Option<(String, bool)> = match act {
         Act::ToggleYtVideo => {
             let on = yt_video_enabled(&shell.settings);

@@ -1,18 +1,21 @@
 // an album or playlist, its cover down the left melting into its own colour or small on top of the list, whichever the look picks
 
+use super::artwork::{CoverColumn, PAGE_EDGE, WHOLE};
 use super::shelves::Frame;
+use super::sorting::Sorting;
 use super::track_table::{Listing, Table};
 use super::{Covers, Opened};
-use crate::backend::{Collection, CollectionId};
-use crate::gfx::{Backdrop, Color, Edge, Fill, Layer, Mask, Rect, Scene};
+use crate::backend::Collection;
+use crate::gfx::{Color, Fill, Rect, Scene};
 use crate::theme::{font, TEXT};
 use crate::transport::play_glyph;
 use crate::ui::{col, div, icon, id, id_at, image, row, text, text_raw, El, Num, Reorder, States, Style, Ui};
 use crate::widgets::{look_button, styled_button};
+use mochy_core::youtube::models::SongItem;
+use std::collections::HashMap;
 
 // the cover takes this much of the width, its last stretch fading and blurring into the page's colour
 const COVER_FRAC: f32 = 0.48;
-const DISSOLVE: f32 = 300.0;
 
 // the table starts this far across and down, clear of the pill, and rows scrolling up fade out over the band above it
 const TABLE_FROM: f32 = 0.53;
@@ -28,6 +31,9 @@ const THEME_SAMPLE: f32 = 56.0;
 pub struct CollectionPage {
     pub opened: Opened,
     pub loaded: Option<Result<Collection, String>>,
+    pub sorting: Sorting,
+    // the songs in the order they came, kept while they're shown in another
+    usual: Vec<SongItem>,
     // one of your own playlists, whose songs can be dragged into a new order
     pub editable: bool,
 }
@@ -37,6 +43,7 @@ pub enum Action {
     Play(usize),
     Shuffle,
     Download,
+    Sort,
     Back,
     Retry,
     // a song's menu, from its ••• (anchored there) or a right click (at the pointer)
@@ -45,13 +52,36 @@ pub enum Action {
 
 impl CollectionPage {
     pub fn new(opened: Opened) -> Self {
-        Self { opened, loaded: None, editable: false }
+        Self { opened, loaded: None, sorting: Sorting::default(), usual: Vec::new(), editable: false }
+    }
+
+    // the songs came in, and a list that was sorted before it was asked for again stays that way
+    pub fn accept(&mut self, result: Result<Collection, String>, plays: &HashMap<String, u32>) {
+        self.usual.clear();
+        self.loaded = Some(result);
+        self.sort(self.sorting, plays);
+    }
+
+    pub fn sort(&mut self, sorting: Sorting, plays: &HashMap<String, u32>) {
+        self.sorting = sorting;
+        let Some(Ok(collection)) = self.loaded.as_mut() else { return };
+        if self.usual.is_empty() {
+            if sorting.is_usual() {
+                return;
+            }
+            self.usual = collection.songs.clone();
+        }
+        collection.songs = sorting.songs(&self.usual, plays).into_iter().map(|i| self.usual[i].clone()).collect();
+        if sorting.is_usual() {
+            self.usual = Vec::new();
+        }
     }
 
     // reads a drag on your own playlist's rows, and a drop moves the song on the page at once so this frame already draws the new order, handing back the song and the one whose spot it took
     pub fn reorder(&mut self, ui: &mut Ui) -> (Reorder, Option<(String, String)>) {
         let count = self.collection().map_or(0, |c| c.songs.len());
-        if !self.editable || count == 0 {
+        // dragging only means something in the list's own order
+        if !self.can_reorder() || count == 0 {
             return (Reorder::default(), None);
         }
         let style = ui.part("collection", None, States::NONE);
@@ -65,6 +95,10 @@ impl CollectionPage {
         (drag, Some(moved))
     }
 
+    fn can_reorder(&self) -> bool {
+        self.editable && self.sorting.is_usual()
+    }
+
     fn collection(&self) -> Option<&Collection> {
         self.loaded.as_ref().and_then(|r| r.as_ref().ok())
     }
@@ -73,11 +107,11 @@ impl CollectionPage {
         self.collection().and_then(|c| c.cover.as_deref()).or(self.opened.cover.as_deref())
     }
 
-    pub fn songs(&self) -> &[mochy_core::youtube::models::SongItem] {
+    pub fn songs(&self) -> &[SongItem] {
         self.collection().map_or(&[], |c| c.songs.as_slice())
     }
 
-    // the page's colour behind everything, and the figma-style square cover (or live animated canvas) melting into a flipped stretched blurred bottom via progressive blur
+    // the square artwork and its soft reflection use the same geometry as the player
     #[allow(clippy::too_many_arguments)]
     pub fn backdrop(&self, ui: &mut Ui, scene: &mut Scene, covers: &mut Covers<'_>, area: Rect, theme: Color, live_canvas: Option<crate::gfx::ImageId>, canvas_fade: f32) {
         let url = self.cover().map(str::to_string);
@@ -91,77 +125,36 @@ impl CollectionPage {
             return;
         }
         scene.fill(area, 0.0, theme);
-        let cw = area.w * COVER_FRAC;
-        let static_pic = url.as_deref().and_then(|u| covers.get(u, cw, cw));
-        let Some(active) = live_canvas.or(static_pic) else { return };
-
-        let rect = Rect::new(area.x, area.y, cw, area.h);
-        // a true square cover on top, capped at 74% of the height so the blurred panel below always has room for the title and buttons
-        let sq = cw.min(area.h * 0.74);
-        let overlap = (sq * 0.14).clamp(48.0, 88.0);
-        let top_rect = Rect::new(area.x, area.y, cw, sq);
-        let bot_y = (area.y + sq - overlap).max(area.y);
-        let bot_rect = Rect::new(area.x, bot_y, cw, area.bottom() - bot_y);
+        let column = CoverColumn::new(Rect::new(area.x, area.y, area.w * COVER_FRAC, area.h), PAGE_EDGE);
+        let side = column.square.w;
+        let still = url.as_deref().and_then(|u| covers.get(u, side, side));
+        if live_canvas.is_none() && still.is_none() {
+            return;
+        }
+        if let Some(soft) = url.as_deref().and_then(|u| covers.images.soft(covers.backend, u)) {
+            column.soft(scene, soft, WHOLE, 1.0, true);
+        }
+        if let Some(image) = still.filter(|_| live_canvas.is_none() || canvas_fade < 0.999) {
+            column.sharp(scene, image, 1.0);
+        }
+        if let Some(image) = live_canvas.filter(|_| canvas_fade > 0.001) {
+            column.sharp(scene, image, canvas_fade);
+        }
         let glare = url.as_deref().map_or(0.0, |u| covers.glare(u));
-
-        scene.push_layer(Layer::new(rect).mask(Mask::linear((rect.right() - DISSOLVE, 0.0), (rect.right(), 0.0), 1.0, 0.0).eased()));
-
-        // 1. blurred flipped bottom extension underneath so the square cover melts into it with zero seam line
-        scene.push_layer(Layer::new(bot_rect).blur(32.0));
-        scene.image_uv(active, bot_rect, [0.0, 1.0, 1.0, 0.22], 0.0, 1.0);
-        scene.pop_layer();
-
-        // 2. crisp square artwork on top, its bottom edge eased smoothly into the blurred reflection below
-        scene.push_layer(Layer::new(top_rect).mask(Mask::linear((0.0, area.y + sq - overlap), (0.0, area.y + sq), 1.0, 0.0).eased()));
-        if let Some(st) = static_pic {
-            if canvas_fade < 0.999 {
-                scene.image(st, top_rect, 0.0, 1.0);
-            }
-        }
-        if let Some(cv) = live_canvas {
-            if canvas_fade > 0.001 {
-                scene.image(cv, top_rect, 0.0, canvas_fade);
-            }
-        }
-        scene.pop_layer();
-
-        // 3. progressive blur on top across the lower transition so the square cover dissolves silkily into the blurred bottom
-        let seam_h = (sq * 0.30).clamp(96.0, 175.0);
-        let prog_y = (area.y + sq - seam_h).max(area.y);
-        let prog_rect = Rect::new(area.x, prog_y, cw, area.bottom() - prog_y);
-        scene.backdrop(Backdrop::progressive(prog_rect, 38.0, Edge::Bottom).ramp(0.62));
-
-        // 4. readability shade under title & play/shuffle controls, inside the horizontal dissolve layer
-        let foot_y = (area.y + sq - seam_h * 0.5).max(area.y);
-        let foot = Rect::new(area.x, foot_y, cw, area.bottom() - foot_y);
-        scene.fill(
-            foot,
-            0.0,
-            Fill::Linear {
-                from: (0.0, foot.y),
-                to: (0.0, foot.bottom()),
-                start: Color::TRANSPARENT,
-                end: Color::BLACK.with_alpha(0.52 + 0.28 * glare),
-            },
-        );
-        scene.pop_layer();
-
-        // right-edge progressive blur melting the cover stack smoothly into the theme colour behind the song table
-        let band = Backdrop::progressive(Rect::new(rect.right() - DISSOLVE - 50.0, area.y, DISSOLVE + 110.0, area.h), 54.0, Edge::Right);
-        scene.backdrop(band.mask(Mask::linear((rect.right(), 0.0), (rect.right() + 60.0, 0.0), 1.0, 0.0)));
+        column.shade(scene, 0.64 + 0.28 * glare);
     }
 
     // playing is the song playing now, if any, so its row and the play pill can show it
     #[allow(clippy::too_many_arguments)]
     pub fn view<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, frame: &Frame, area: Rect, playing: Option<&str>, sounding: bool, drag: &Reorder) -> (El<'a>, Action) {
-        let mut action = [("collection-back", Action::Back), ("collection-play", Action::Play(0)), ("collection-shuffle", Action::Shuffle), ("collection-retry", Action::Retry), ("collection-download", Action::Download)]
+        let mut action = [("collection-back", Action::Back), ("collection-play", Action::Play(0)), ("collection-shuffle", Action::Shuffle), ("collection-retry", Action::Retry), ("collection-download", Action::Download), ("collection-sort", Action::Sort)]
             .into_iter()
             .find_map(|(me, action)| ui.clicked(id(me)).then_some(action))
             .unwrap_or(Action::None);
         let style = ui.part("collection", None, States::NONE);
         let mine = self.songs().iter().any(|s| Some(s.id.as_str()) == playing);
         let words = self.words(ui, &style, mine && sounding);
-        let listing = |first_y| Listing { playing, editable: self.editable, drag, first_y, view_h: area.h };
+        let listing = |first_y| Listing { playing, editable: self.can_reorder(), drag, first_y, view_h: area.h };
         if on_top(ui) {
             let (top, right, bottom, left) = (style.num(Num::PadTop, frame.top), frame.gutter, frame.bottom, frame.content_x);
             let table = Table::of(ui, &style, frame.width - left - right);
@@ -194,7 +187,7 @@ impl CollectionPage {
 
     // the column titles and the songs under them, or what stands in for the songs
     fn songs_in<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, table: &Table, list: El<'a>, listing: Listing<'_>, action: &mut Action) -> El<'a> {
-        let list = list.child(table.head(ui, self.editable));
+        let list = list.child(table.head(ui, self.can_reorder()));
         match &self.loaded {
             None => list.children(table.waiting()),
             Some(Err(message)) => list
@@ -211,7 +204,8 @@ impl CollectionPage {
             None => (self.opened.title.as_str(), ""),
         };
         let (big, small) = (ui.style(Some(style), "collection-title", None, States::NONE), ui.style(Some(style), "collection-text", None, States::NONE));
-        let can_download = matches!(self.opened.id, CollectionId::Playlist(_)) && self.collection().is_some_and(|c| !c.songs.is_empty() || c.continuation.is_some());
+        let has_songs = self.collection().is_some_and(|c| !c.songs.is_empty() || c.continuation.is_some());
+        let is_sorted = !self.sorting.is_usual();
         let buttons = row()
             .wrap()
             .gap(9.0)
@@ -219,7 +213,8 @@ impl CollectionPage {
             .margin(14.0, 0.0, 0.0, 0.0)
             .child(play_button(ui, style, sounding))
             .child(button(ui, style, "collection-shuffle", "round", "shuffle", ""))
-            .child_if(can_download, || button(ui, style, "collection-download", "", "download", "Download playlist"));
+            .child_if(has_songs, || button(ui, style, "collection-download", "round", "download", ""))
+            .child_if(has_songs, || button(ui, style, "collection-sort", if is_sorted { "round open" } else { "round" }, "list", ""));
         col()
             .child(text_raw(title, big.text().lines(2)))
             .child_if(!subtitle.is_empty(), || text_raw(subtitle, small.text().lines(1)).margin(4.0, 0.0, 0.0, 0.0))

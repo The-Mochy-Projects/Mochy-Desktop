@@ -321,6 +321,12 @@ impl<'a> El<'a> {
         self
     }
 
+    // takes the fill, the glass, the outline and the shadow off again, for something that borrows another surface
+    pub fn bare(mut self) -> Self {
+        self.look = Look { clip: self.look.clip, opacity: self.look.opacity, scale: self.look.scale, pivot: self.look.pivot, offset: self.look.offset, ..Look::default() };
+        self
+    }
+
     pub fn stroke(mut self, width: f32, color: Color) -> Self {
         self.look.stroke = Some((width, color));
         self
@@ -444,6 +450,8 @@ pub(crate) struct Engine {
     tree: TaffyTree<usize>,
     // where the phone's floating mini player and tabs begin, so a scroll view running under them can scroll its end clear
     pub foot: Option<f32>,
+    // scroll bars are off unless they're asked for in settings
+    pub bars: bool,
 }
 
 impl Default for Engine {
@@ -451,7 +459,7 @@ impl Default for Engine {
     fn default() -> Self {
         let mut tree = TaffyTree::new();
         tree.disable_rounding();
-        Self { tree, foot: None }
+        Self { tree, foot: None, bars: false }
     }
 }
 
@@ -590,8 +598,8 @@ impl Engine {
                 p.scene.pop_clip();
             }
         }
-        // a vertical scroll view that has somewhere to go shows a scrollbar along its right edge, on top of its content
-        if let (true, Some((id, Axis::Y))) = (draw_self && el.scrollbar && !visible.is_empty(), el.scroll) {
+        // with scroll bars on, a view that has somewhere to go shows one along its right edge, on top of its content
+        if let (true, Some((id, Axis::Y))) = (self.bars && draw_self && el.scrollbar && !visible.is_empty(), el.scroll) {
             if let Some(state) = scrolls.get_mut(&id) {
                 paint_scrollbar(p, hits, id, state, rect, visible, el.bar_clear);
             }
@@ -632,11 +640,11 @@ fn paint_scrollbar(p: &mut Painter<'_>, hits: &mut Vec<Hit>, id: Id, state: &mut
     let glow = state.glow.clamp(0.0, 1.0);
     let w = BAR_REST + (BAR_WIDE - BAR_REST) * glow;
     let right = rect.x + rect.w - BAR_INSET;
-    // the track only shows once the bar is lit, the thumb always shows faintly so it's clear the page scrolls
+    // the bar only shows under the pointer and while the page moves, so it's never a line across the picture
     if glow > 0.01 {
         p.scene.fill(Rect::new(right - w, top, w, len), w * 0.5, crate::gfx::Color::WHITE.with_alpha(0.06 * glow));
     }
-    p.scene.fill(Rect::new(right - w, thumb_y, w, thumb), w * 0.5, crate::gfx::Color::WHITE.with_alpha(0.3 + 0.3 * glow));
+    p.scene.fill(Rect::new(right - w, thumb_y, w, thumb), w * 0.5, crate::gfx::Color::WHITE.with_alpha(0.62 * glow));
 
     let strip = Rect::new(rect.x + rect.w - BAR_HIT, top, BAR_HIT, len).intersect(&visible);
     if !strip.is_empty() {
@@ -769,6 +777,18 @@ mod tests {
         let fill = tree.children(bar).unwrap()[0];
         assert_eq!(tree.layout(bar).unwrap().size.width, 300.0 - 40.0);
         assert_eq!(tree.layout(fill).unwrap().size.width, 130.0);
+    }
+
+    #[test]
+    fn long_playlist_keeps_header_and_footer_in_place() {
+        let list = col().scroll_y(1).h(0.0).min_h(0.0).grow(1.0).child(div().h(46000.0).no_shrink());
+        let rail = col().child(div().h(300.0).no_shrink()).child(list).child(div().h(90.0).no_shrink());
+        let (tree, root) = lay_out(rail, 80.0, 540.0);
+        let children = tree.children(root).unwrap();
+        let viewport = tree.layout(children[1]).unwrap();
+        assert_eq!(viewport.size.height, 150.0);
+        assert!(viewport.scroll_height() > 45000.0);
+        assert_eq!(tree.layout(children[2]).unwrap().location.y, 450.0);
     }
 
     #[test]

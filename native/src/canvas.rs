@@ -7,13 +7,16 @@ use mochy_core::youtube::models::SongItem;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 
 pub const FRAME_SIZE_HQ: u32 = 768;
 pub const FRAME_SIZE_LQ: u32 = 512;
+// the clip is fetched at the size it's shown at, since decoding a 1080 one took longer than its frames last and the cover fell behind
+const CLIP_SIDE_HQ: u32 = FRAME_SIZE_HQ;
+const CLIP_SIDE_LQ: u32 = 480;
 pub const BANNER_HQ: (u32, u32) = (1280, 720);
 pub const BANNER_LQ: (u32, u32) = (854, 480);
 
@@ -863,22 +866,27 @@ fn find_tracks_items(v: &Value) -> Option<&Vec<Value>> {
     None
 }
 
+// part of a cached clip's name, carrying the size so the heavy 1080 ones saved before aren't picked up again
+fn clip_tier(high_quality: bool) -> &'static str {
+    if high_quality { "hq768" } else { "lq" }
+}
+
 // a song's animated cover as a clip on disk, one saved before needs no network at all, else it's looked up and saved
 pub async fn song_clip(http: &reqwest::Client, song: &SongItem, high_quality: bool) -> Option<PathBuf> {
-    let tier = if high_quality { "hq" } else { "lq" };
+    let tier = clip_tier(high_quality);
     let name = format!("{tier}_{}", song.id);
     if let Some(path) = cached_clip(&name) {
         return Some(path);
     }
     let album = song.album.as_ref().map(|a| a.name.as_str());
     let url = lookup_canvas_url(http, &song.title, &song.artist_names(), album, song.duration).await?;
-    let side = if high_quality { 1080 } else { 480 };
+    let side = if high_quality { CLIP_SIDE_HQ } else { CLIP_SIDE_LQ };
     save_clip(http, name, url, side, 24).await
 }
 
 // an album or playlist's animated cover, using the album's own name and artist first and then its first song
 pub async fn collection_clip(http: &reqwest::Client, key: &str, title: &str, artist: &str, is_album: bool, first_song: Option<&SongItem>, high_quality: bool) -> Option<PathBuf> {
-    let tier = if high_quality { "hq" } else { "lq" };
+    let tier = clip_tier(high_quality);
     let name = format!("{tier}_col_{key}");
     if let Some(path) = cached_clip(&name) {
         return Some(path);
@@ -890,7 +898,7 @@ pub async fn collection_clip(http: &reqwest::Client, key: &str, title: &str, art
             url = lookup_canvas_url(http, &song.title, &song.artist_names(), album, song.duration).await;
         }
     }
-    let side = if high_quality { 1080 } else { 480 };
+    let side = if high_quality { CLIP_SIDE_HQ } else { CLIP_SIDE_LQ };
     save_clip(http, name, url?, side, 24).await
 }
 
@@ -1070,9 +1078,43 @@ fn prune_cache(dir: &std::path::Path, keep: usize) {
     }
 }
 
-// the soft copy mirrored behind the player, 128px and blurred like the phone's 96px reflection, made fresh every frame so it moves as smoothly as the cover
-const BG_SIZE: u32 = 128;
+// a soft copy this small is only 16 kb to upload, and the decoder's own thread makes it once per frame
+const BG_SIZE: u32 = 64;
 const BG_BLUR: usize = 4;
+
+#[derive(Default)]
+pub(crate) struct LiveBackdrop {
+    enabled: AtomicBool,
+    // the frame's width over its height as f32 bits, since the soft copy itself is always square
+    aspect: AtomicU32,
+    latest: Mutex<FrameSlot>,
+}
+
+impl LiveBackdrop {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn aspect(&self) -> f32 {
+        let aspect = f32::from_bits(self.aspect.load(Ordering::Relaxed));
+        if aspect > 0.0 { aspect } else { 1.0 }
+    }
+
+    pub(crate) fn enable(&self, on: bool) {
+        self.enabled.store(on, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut slot) = self.latest.lock() {
+            slot.clear();
+        }
+    }
+
+    pub(crate) fn upload(&self, gpu: &Gpu, renderer: &mut Renderer, texture: &mut Option<ImageId>) -> Option<ImageId> {
+        FrameSlot::upload(&self.latest, gpu, renderer, texture, BG_SIZE, BG_SIZE)
+    }
+}
+
 const HIBERNATE_AFTER: Duration = Duration::from_secs(2);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 const FFMPEG_FRAME_TIME: Duration = Duration::from_micros(41_667);
@@ -1085,9 +1127,8 @@ pub struct CanvasPlayer {
     stop: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
     hibernate_now: Arc<AtomicBool>,
-    background: Arc<AtomicBool>,
+    background: Arc<LiveBackdrop>,
     latest: Arc<Mutex<FrameSlot>>,
-    latest_bg: Arc<Mutex<FrameSlot>>,
     texture: Option<ImageId>,
     bg_texture: Option<ImageId>,
 }
@@ -1101,28 +1142,26 @@ impl CanvasPlayer {
     // any frame size, cropped from the middle like css object fit cover, with soft background reflection for square covers
     pub fn start_sized(song_id: String, clip_path: PathBuf, width: u32, height: u32, wake: Wake) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let visible = Arc::new(AtomicBool::new(true));
+        let visible = Arc::new(AtomicBool::new(false));
         let hibernate_now = Arc::new(AtomicBool::new(false));
-        let background = Arc::new(AtomicBool::new(false));
+        let background = Arc::new(LiveBackdrop::default());
         let latest = Arc::new(Mutex::new(FrameSlot::default()));
-        let latest_bg = Arc::new(Mutex::new(FrameSlot::default()));
-        let (stop_bg, visible_bg, hib_bg, wants_bg, frames, bgs) = (
+        let (stop_bg, visible_bg, hib_bg, backdrop, frames) = (
             stop.clone(),
             visible.clone(),
             hibernate_now.clone(),
             background.clone(),
             latest.clone(),
-            latest_bg.clone(),
         );
         let _ = std::thread::Builder::new().name("mochy-canvas".into()).spawn(move || {
             if let Some(mut decoder) = PureH264Loop::open(&clip_path) {
-                run_pure_h264(&mut decoder, width, height, &stop_bg, &visible_bg, &hib_bg, &wants_bg, &frames, &bgs, &wake);
+                run_pure_h264(&mut decoder, width, height, &stop_bg, &visible_bg, &hib_bg, &backdrop, &frames, &wake);
                 return;
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            run_ffmpeg_pipe(&clip_path, width, height, &stop_bg, &visible_bg, &hib_bg, &wants_bg, &frames, &bgs, &wake);
+            run_ffmpeg_pipe(&clip_path, width, height, &stop_bg, &visible_bg, &hib_bg, &backdrop, &frames, &wake);
         });
-        Self { song_id, width, height, stop, visible, hibernate_now, background, latest, latest_bg, texture: None, bg_texture: None }
+        Self { song_id, width, height, stop, visible, hibernate_now, background, latest, texture: None, bg_texture: None }
     }
 
     pub fn song_id(&self) -> &str {
@@ -1139,13 +1178,13 @@ impl CanvasPlayer {
 
     // whether the soft copy behind the player is wanted, no frame spends time on it while off
     pub fn set_background(&self, on: bool) {
-        self.background.store(on, Ordering::Relaxed);
+        self.background.enable(on);
     }
 
     // drops gpu textures and cpu frame buffers right away when entering the background
     pub fn release_gpu(&mut self, renderer: &mut Renderer) {
         self.visible.store(false, Ordering::Relaxed);
-        self.background.store(false, Ordering::Relaxed);
+        self.background.enable(false);
         self.hibernate_now.store(true, Ordering::Relaxed);
         if let Some(id) = self.texture.take() {
             renderer.remove_image(id);
@@ -1156,9 +1195,7 @@ impl CanvasPlayer {
         if let Ok(mut s) = self.latest.lock() {
             s.clear();
         }
-        if let Ok(mut s) = self.latest_bg.lock() {
-            s.clear();
-        }
+        self.background.clear();
     }
 
     // stops decoding immediately and hands back any texture ids so the renderer can destroy them later
@@ -1167,9 +1204,7 @@ impl CanvasPlayer {
         if let Ok(mut s) = self.latest.lock() {
             s.clear();
         }
-        if let Ok(mut s) = self.latest_bg.lock() {
-            s.clear();
-        }
+        self.background.clear();
         let mut out = Vec::new();
         if let Some(id) = self.texture.take() {
             out.push(id);
@@ -1182,36 +1217,11 @@ impl CanvasPlayer {
 
     // uploads any newly decoded frame into the single reused gpu texture and recycles the cpu buffer
     pub fn upload(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
-        let frame = self.latest.lock().ok().and_then(|mut s| s.take_ready());
-        if let Some(rgba) = frame {
-            match self.texture {
-                Some(id) => {
-                    renderer.update_image_premul(gpu, id, self.width, self.height, &rgba);
-                }
-                None => self.texture = Some(renderer.upload_image_premul(gpu, self.width, self.height, &rgba)),
-            }
-            if let Ok(mut s) = self.latest.lock() {
-                s.recycle(rgba);
-            }
-        }
-        self.texture
+        FrameSlot::upload(&self.latest, gpu, renderer, &mut self.texture, self.width, self.height)
     }
 
-    // uploads the blurred background copy in place and recycles its buffer
     pub fn upload_bg(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
-        let frame = self.latest_bg.lock().ok().and_then(|mut s| s.take_ready());
-        if let Some(rgba) = frame {
-            match self.bg_texture {
-                Some(id) => {
-                    renderer.update_image_premul(gpu, id, BG_SIZE, BG_SIZE, &rgba);
-                }
-                None => self.bg_texture = Some(renderer.upload_image_premul(gpu, BG_SIZE, BG_SIZE, &rgba)),
-            }
-            if let Ok(mut s) = self.latest_bg.lock() {
-                s.recycle(rgba);
-            }
-        }
-        self.bg_texture
+        self.background.upload(gpu, renderer, &mut self.bg_texture)
     }
 
     pub fn dispose(mut self, renderer: &mut Renderer) {
@@ -1219,9 +1229,7 @@ impl CanvasPlayer {
         if let Ok(mut s) = self.latest.lock() {
             s.clear();
         }
-        if let Ok(mut s) = self.latest_bg.lock() {
-            s.clear();
-        }
+        self.background.clear();
         if let Some(id) = self.texture.take() {
             renderer.remove_image(id);
         }
@@ -1245,20 +1253,15 @@ fn run_pure_h264(
     stop: &AtomicBool,
     visible: &AtomicBool,
     hibernate_now: &AtomicBool,
-    wants_bg: &AtomicBool,
+    backdrop: &LiveBackdrop,
     frames: &Mutex<FrameSlot>,
-    bgs: &Mutex<FrameSlot>,
     wake: &Wake,
 ) {
-    let square = width == height;
     let frame_bytes = (width * height * 4) as usize;
-    let bg_bytes = if square { (BG_SIZE * BG_SIZE * 4) as usize } else { 0 };
     let frame_time = decoder.frame_time();
     let mut scaler = YuvScaler::default();
-    let mut blur = SoftBlur::new(BG_SIZE as usize);
+    let mut blur = SoftBlur::default();
     let mut buf = vec![0u8; frame_bytes];
-    let mut bg_buf = vec![0u8; bg_bytes];
-    let mut bg_tick = 0u32;
     let mut hidden_since: Option<Instant> = None;
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -1269,16 +1272,12 @@ fn run_pure_h264(
                 if !buf.is_empty() {
                     buf = Vec::new();
                 }
-                if !bg_buf.is_empty() {
-                    bg_buf = Vec::new();
-                }
                 scaler = YuvScaler::default();
                 if let Ok(mut slot) = frames.lock() {
                     slot.clear();
                 }
-                if let Ok(mut slot) = bgs.lock() {
-                    slot.clear();
-                }
+                backdrop.clear();
+                blur = SoftBlur::default();
             }
             std::thread::sleep(Duration::from_millis(120));
             due = Instant::now();
@@ -1288,21 +1287,9 @@ fn run_pure_h264(
         if buf.len() != frame_bytes {
             buf.resize(frame_bytes, 0);
         }
-        if square && bg_buf.len() != bg_bytes {
-            bg_buf.resize(bg_bytes, 0);
-        }
         let Some(frame) = decoder.next_frame() else { break };
         scaler.convert(&frame, width, height, &mut buf);
-        if square && wants_bg.load(Ordering::Relaxed) {
-            // blurred reflection moves smoothly at half video rate while halving blur cpu cost
-            if bg_tick.is_multiple_of(2) {
-                blur.render(&buf, width, height, &mut bg_buf);
-                if let Ok(mut slot) = bgs.lock() {
-                    slot.publish(&mut bg_buf);
-                }
-            }
-            bg_tick = bg_tick.wrapping_add(1);
-        }
+        blur.publish(backdrop, &buf, width, height);
         if let Ok(mut slot) = frames.lock() {
             slot.publish(&mut buf);
         }
@@ -1326,9 +1313,8 @@ fn run_ffmpeg_pipe(
     stop: &AtomicBool,
     visible: &AtomicBool,
     hibernate_now: &AtomicBool,
-    wants_bg: &AtomicBool,
+    backdrop: &LiveBackdrop,
     frames: &Mutex<FrameSlot>,
-    bgs: &Mutex<FrameSlot>,
     wake: &Wake,
 ) {
     use std::io::Read;
@@ -1351,14 +1337,10 @@ fn run_ffmpeg_pipe(
         };
         Some((child, out))
     };
-    let square = width == height;
     let frame_bytes = (width * height * 4) as usize;
-    let bg_bytes = if square { (BG_SIZE * BG_SIZE * 4) as usize } else { 0 };
-    let mut blur = SoftBlur::new(BG_SIZE as usize);
+    let mut blur = SoftBlur::default();
     let mut buf = Vec::new();
-    let mut bg_buf = Vec::new();
     let mut pipe: Option<(Child, ChildStdout)> = None;
-    let mut bg_tick = 0u32;
     let mut hidden_since: Option<Instant> = None;
     let mut due = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -1372,15 +1354,11 @@ fn run_ffmpeg_pipe(
                 if !buf.is_empty() {
                     buf = Vec::new();
                 }
-                if !bg_buf.is_empty() {
-                    bg_buf = Vec::new();
-                }
                 if let Ok(mut slot) = frames.lock() {
                     slot.clear();
                 }
-                if let Ok(mut slot) = bgs.lock() {
-                    slot.clear();
-                }
+                backdrop.clear();
+                blur = SoftBlur::default();
             }
             std::thread::sleep(Duration::from_millis(120));
             due = Instant::now();
@@ -1396,22 +1374,11 @@ fn run_ffmpeg_pipe(
         if buf.len() != frame_bytes {
             buf.resize(frame_bytes, 0);
         }
-        if square && bg_buf.len() != bg_bytes {
-            bg_buf.resize(bg_bytes, 0);
-        }
         let Some((_, out)) = pipe.as_mut() else { break };
         if out.read_exact(&mut buf).is_err() {
             break;
         }
-        if square && wants_bg.load(Ordering::Relaxed) {
-            if bg_tick.is_multiple_of(2) {
-                blur.render(&buf, width, height, &mut bg_buf);
-                if let Ok(mut slot) = bgs.lock() {
-                    slot.publish(&mut bg_buf);
-                }
-            }
-            bg_tick = bg_tick.wrapping_add(1);
-        }
+        blur.publish(backdrop, &buf, width, height);
         if let Ok(mut slot) = frames.lock() {
             slot.publish(&mut buf);
         }
@@ -1431,25 +1398,28 @@ fn run_ffmpeg_pipe(
 }
 
 // reusable scratch buffers for downsampling and box blurring animated covers with zero per frame heap allocations
-struct SoftBlur {
-    n: usize,
+#[derive(Default)]
+pub(crate) struct SoftBlur {
     a: Vec<f32>,
     b: Vec<f32>,
     tmp: Vec<f32>,
+    rgba: Vec<u8>,
 }
 
 impl SoftBlur {
-    fn new(n: usize) -> Self {
-        let len = n * n * 3;
-        Self { n, a: vec![0.0; len], b: vec![0.0; len], tmp: vec![0.0; len] }
-    }
-
-    fn render(&mut self, frame: &[u8], width: u32, height: u32, out_rgba: &mut [u8]) {
-        let n = self.n;
-        let (w, h) = (width as usize, height as usize);
-        if w == 0 || h == 0 || out_rgba.len() < n * n * 4 {
-            return;
+    pub(crate) fn publish(&mut self, backdrop: &LiveBackdrop, frame: &[u8], width: u32, height: u32) -> bool {
+        if !backdrop.is_enabled() || width == 0 || height == 0 {
+            return false;
         }
+        backdrop.aspect.store((width as f32 / height as f32).to_bits(), Ordering::Relaxed);
+        let n = BG_SIZE as usize;
+        if self.rgba.is_empty() {
+            self.a.resize(n * n * 3, 0.0);
+            self.b.resize(n * n * 3, 0.0);
+            self.tmp.resize(n * n * 3, 0.0);
+            self.rgba.resize(n * n * 4, 0);
+        }
+        let (w, h) = (width as usize, height as usize);
         // stride sample large covers since two box blurs erase fine subpixel detail anyway
         let step_x = (w / n / 2).max(1);
         let step_y = (h / n / 2).max(1);
@@ -1486,21 +1456,16 @@ impl SoftBlur {
         box_blur_into(&self.b, &mut self.tmp, &mut self.a, n, BG_BLUR);
         for (i, c) in self.a.chunks_exact(3).enumerate() {
             let o = i * 4;
-            out_rgba[o] = c[0] as u8;
-            out_rgba[o + 1] = c[1] as u8;
-            out_rgba[o + 2] = c[2] as u8;
-            out_rgba[o + 3] = 255;
+            self.rgba[o] = c[0] as u8;
+            self.rgba[o + 1] = c[1] as u8;
+            self.rgba[o + 2] = c[2] as u8;
+            self.rgba[o + 3] = 255;
         }
+        if let Ok(mut slot) = backdrop.latest.lock() {
+            slot.publish(&mut self.rgba);
+        }
+        true
     }
-}
-
-// shrinks any decoded cover frame to 128px and box blurs it twice for the soft reflection behind the player
-#[allow(dead_code)]
-pub(crate) fn soft_copy(frame: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let mut blur = SoftBlur::new(BG_SIZE as usize);
-    let mut out = vec![0u8; (BG_SIZE * BG_SIZE * 4) as usize];
-    blur.render(frame, width, height, &mut out);
-    out
 }
 
 // one horizontal and one vertical box pass clamped at the edges using caller owned buffers
@@ -1677,6 +1642,31 @@ fn close_duration(candidate_secs: Option<f64>, wanted_secs: Option<i64>) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backdrop_only_blurs_requested_frames_and_replaces_stale_pixels() {
+        let mut blur = SoftBlur::default();
+        let bg = LiveBackdrop::default();
+        let mut pixels = [240, 0, 10, 255].repeat(128 * 128);
+        assert!(!blur.publish(&bg, &pixels, 128, 128));
+        assert!(blur.rgba.is_empty());
+        bg.enable(true);
+        assert!(blur.publish(&bg, &pixels, 128, 128));
+        for row in pixels.chunks_exact_mut(128 * 4) {
+            row[64 * 4..].fill(255);
+        }
+        assert!(blur.publish(&bg, &pixels, 128, 128));
+        let frame = bg.latest.lock().unwrap().take_ready().unwrap();
+        let side = BG_SIZE as usize;
+        assert_eq!(frame.len(), side * side * 4);
+        let green = |x: usize| frame[x * 4 + 1];
+        assert_eq!(green(0), 0);
+        assert!((1..255).contains(&green(side / 2)));
+        assert_eq!(green(side - 1), 255);
+        bg.enable(false);
+        assert!(!blur.publish(&bg, &pixels, 128, 128));
+        assert!(bg.latest.lock().unwrap().take_ready().is_none());
+    }
 
     #[test]
     fn canvas_match_follows_phone_rules() {

@@ -1,17 +1,25 @@
 // the pages that fill the main area, one file each, and what they need to ask for covers while they build
 
 pub mod artist;
+mod artist_banner;
 pub mod artwork;
 pub mod collection;
 pub mod downloads;
+pub(crate) mod drawn_cover;
 pub mod hero;
 mod hero_banner;
 pub mod home;
 pub mod library;
+pub mod library_head;
+pub mod library_home;
+pub mod library_tiles;
+pub mod profile;
 pub mod local;
 pub mod search;
 pub mod sections;
 pub mod shelves;
+pub mod song_rows;
+pub mod sorting;
 mod track_table;
 
 use crate::backend::{Backend, CollectionId};

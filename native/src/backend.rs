@@ -12,11 +12,13 @@ use mochy_core::profiles::{self, Check, Registry};
 use mochy_core::updater::{self, Prepared, Release};
 use mochy_core::link::{DeviceView, LinkHub, LinkStateView, PairingView, PlayerMirror};
 use mochy_core::local::LocalMusic;
-use mochy_core::lyrics::models::{Lyrics, LyricsProvider, LyricsQuery};
+use mochy_core::lyrics::models::{Lyrics, LyricsCandidate, LyricsProvider, LyricsQuery};
 use mochy_core::lyrics::service::LyricsService;
 use mochy_core::recommend::{self, Recommender, RowKind, Taste};
 use mochy_core::youtube::innertube::InnerTube;
+use mochy_core::youtube::wish::{Format, Wish};
 use mochy_core::youtube::models::{ArtistPage, FeedSection, HomePage, MoodSection, NextResult, SearchSuggestions, SongItem, StreamInfo, WatchEndpoint, YTItem};
+use futures_util::future::join_all;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,7 +42,11 @@ const MAX_REFRESHES: usize = 3;
 const LINK_CHUNK: u64 = 4 << 20;
 const LINK_TRIES: usize = 6;
 const STREAM_TIMEOUT: Duration = Duration::from_secs(25);
+// a slow source is left behind when they're all asked at once, since the song waits for this
+const COMPARE_TIMEOUT: Duration = Duration::from_secs(6);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(15);
+// the wi-fi blinks and servers get busy, so a cover gets a few goes before its place stays empty
+const IMAGE_TRIES: u32 = 3;
 
 // pixels ready for the gpu, premultiplied rgba plus colour stats worked out off the main thread
 pub struct Pixels {
@@ -101,6 +107,9 @@ pub struct StorageStats {
     pub covers_bytes: u64,
 }
 
+// how long to wait before asking once more for a music video's stream that was refused
+const VIDEO_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub enum Reply {
     // the queue, song and second left playing last time, sent once at startup
     Session(Option<PlayerSession>),
@@ -118,7 +127,7 @@ pub enum Reply {
     ImportedLyrics { song: SongItem, lyrics: Lyrics },
     TranslatedLyrics { song_id: String, language: &'static str, lyrics: Option<Lyrics> },
     // which sources have lyrics for a song and how well timed they are (3 word, 2 line, 1 plain)
-    LyricsScan { song_id: String, found: Vec<(LyricsProvider, i32)> },
+    LyricsScan { song_id: String, found: Vec<LyricsOffer> },
     Canvas { song_id: String, clip: Option<PathBuf> },
     CollectionCanvas { key: String, clip: Option<PathBuf> },
     Stream { song_id: String, handoff: Option<String>, result: Result<Playable, String> },
@@ -153,7 +162,13 @@ pub enum Reply {
     McpStatus(mochy_core::mcp::McpStatus),
     ArtistClip { id: String, clip: Option<PathBuf> },
     SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
-    VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
+    // found says whether the song has a music video at all, so a stream that couldn't be had reads apart
+    // hidden counts the videos put away for the song, so the menu can offer them back
+    VideoStream { song_id: String, found: bool, hidden: usize, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
+    // how many seconds the music video runs ahead of the song, once its sound has been matched up
+    // none when the two couldn't be matched, and the video plays as it is
+    // (song second, seconds ahead) points through the song, none when the video's sound doesn't match
+    VideoOffset { song_id: String, video_id: String, offsets: Option<Vec<(f64, f64)>> },
     LocalTracks { tracks: Vec<mochy_core::local::LocalTrack>, scanning: bool },
 }
 
@@ -231,6 +246,26 @@ pub enum PlaylistEdit {
 pub enum CoverPick {
     Style(String),
     Picture(PathBuf),
+    // nothing of its own, so its first songs' covers show
+    Songs,
+}
+
+// what one source has for a song, as the picker shows it
+#[derive(Clone, Debug, PartialEq)]
+pub struct LyricsOffer {
+    pub provider: LyricsProvider,
+    // 3 when it follows every word, 2 every line and 1 for plain words
+    pub sync: i32,
+    pub first_line: String,
+}
+
+impl LyricsOffer {
+    fn of(candidate: &LyricsCandidate) -> Self {
+        let lines = || candidate.lyrics.lines.iter().map(|line| line.text.trim()).filter(|text| text.chars().count() > 2);
+        // some sources open with who wrote and arranged it, like a name after a colon, and nobody sings that
+        let first = lines().find(|text| !text.contains([':', '：'])).or_else(|| lines().next());
+        Self { provider: candidate.provider, sync: candidate.lyrics.sync_raw, first_line: first.unwrap_or_default().to_string() }
+    }
 }
 
 // which lyrics to fetch, the usual (a remembered pick or the best source), a fresh automatic search, or one source in particular
@@ -245,7 +280,6 @@ pub enum LyricsPick {
 #[allow(dead_code)]
 pub enum LibraryReply {
     Snapshot(LibrarySnapshot),
-    CoverError(String),
 }
 
 // mochy link and remote playback events coming back from the background hub
@@ -273,10 +307,10 @@ enum Request {
     SetLyricsOffset { song_id: String, offset_ms: i32 },
     Canvas { song: SongItem, high_quality: bool },
     CollectionCanvas { key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool },
-    Stream { song: SongItem, high_quality: bool, fresh: bool, handoff: Option<String> },
-    PlayFrom { song: SongItem, module: Module, high_quality: bool },
-    DownloadSong { song: SongItem, high_quality: bool },
-    DownloadPlaylist { playlist: DownloadPlaylist, continuation: Option<String>, high_quality: bool },
+    Stream { song: SongItem, wish: Wish, fresh: bool, handoff: Option<String> },
+    PlayFrom { song: SongItem, module: Module, wish: Wish },
+    DownloadSong { song: SongItem, wish: Wish },
+    DownloadPlaylist { playlist: DownloadPlaylist, continuation: Option<String>, wish: Wish },
     RetryDownloadLyrics(Option<String>),
     SaveDownloadCovers,
     UngroupDownload(String),
@@ -287,8 +321,6 @@ enum Request {
     More { seed: String, continuation: Option<String> },
     Collection(CollectionId),
     Library,
-    SetPlaylistCover { playlist_id: String, cover: Option<String> },
-    PickPlaylistCover { playlist_id: String },
     PickPicture,
     Outputs,
     // a song living on a paired phone, copied into this computer's music folder
@@ -355,7 +387,9 @@ enum Request {
     ModuleShare(Module),
     ArtistClip { id: String, url: String, high_quality: bool },
     SongAbout(SongItem),
-    VideoStream { song: SongItem, high_quality: bool },
+    // skip is a video the listener just said not to show for this song, kept from now on; unhide lets the
+    // ones put away before show again
+    VideoStream { song: SongItem, high_quality: bool, skip: Option<String>, unhide: bool },
     DownloadUpdate(Release),
     McpRestart,
 }
@@ -618,7 +652,10 @@ impl Backend {
                                     let saved = (pick == LyricsPick::Usual).then(|| downloads.manual_lyrics(&song).or_else(|| downloads.lyrics(&song))).flatten();
                                     let (mut best, mut picked) = match pick {
                                         LyricsPick::Provider(p) => {
-                                            let found = lyrics.all_candidates(query, &[p]).await.into_iter().next().map(|c| c.lyrics);
+                                            let found = match lyrics.scanned(&song_id, p).await {
+                                                Some(found) => Some(found),
+                                                None => lyrics.all_candidates(query, &[p]).await.into_iter().next().map(|c| c.lyrics),
+                                            };
                                             if let Some(l) = found.clone() {
                                                 lyrics.choose(l, &song_id).await;
                                             }
@@ -705,7 +742,7 @@ impl Backend {
                                     let song_id = song.id.clone();
                                     let providers = library.get_settings().await.ordered_enabled_providers();
                                     let all = lyrics.all_candidates(LyricsQuery::from_song(&song, None, None), &providers).await;
-                                    Some(Reply::LyricsScan { song_id, found: all.iter().map(|c| (c.provider, c.lyrics.sync_raw)).collect() })
+                                    Some(Reply::LyricsScan { song_id, found: all.iter().map(LyricsOffer::of).collect() })
                                 }
                                 Request::SetLyricsOffset { song_id, offset_ms } => {
                                     library.set_lyrics_offset(&song_id, offset_ms).await?;
@@ -722,10 +759,11 @@ impl Backend {
                                     let clip = crate::canvas::collection_clip(&innertube.http, &key, &title, &artist, is_album, first_song.as_ref(), high_quality).await;
                                     Some(Reply::CollectionCanvas { key, clip })
                                 }
-                                Request::Stream { song, high_quality, fresh, handoff } => {
+                                Request::Stream { song, wish, fresh, handoff } => {
                                     let song_id = song.id.clone();
                                     let pick = picks.lock().ok().and_then(|picks| picks.get(&song_id).cloned());
                                     if let Some(playable) = downloads.playable(&song).filter(|_| pick.is_none()) {
+                                        crate::video_sync::remember_audio(&song_id, &playable.buffer, playable.duration);
                                         return Ok(Some(Reply::Stream { song_id, handoff, result: Ok(playable) }));
                                     }
                                     if song.source.as_deref() == Some(downloads::SOURCE) {
@@ -735,34 +773,41 @@ impl Backend {
                                     if fresh {
                                         innertube.invalidate_stream(&song_id).await;
                                     }
-                                    // sources above youtube music get the first go, and the ones under it step in when youtube can't play a song
                                     let (first, last) = match song.source {
                                         None => modules::around_youtube(&mods.read().await, pick.as_deref()),
                                         Some(_) => Default::default(),
                                     };
-                                    let mut result = linked_or_local(&link, &local, &song).await;
-                                    if result.is_none() {
-                                        result = module_stream(&innertube, &library, &outgoing, &first, &song).await.map(Ok);
-                                    }
-                                    let mut result = match result {
+                                    let result = match linked_or_local(&link, &local, &song).await {
                                         Some(found) => found,
-                                        None => start_stream(&innertube, &song_id, high_quality).await,
-                                    };
-                                    if result.is_err() {
-                                        if let Some(found) = module_stream(&innertube, &library, &outgoing, &last, &song).await {
-                                            result = Ok(found);
+                                        None => {
+                                            // a source somebody picked by hand for this song isn't second guessed
+                                            let wish = Wish { compares: wish.compares && pick.is_none(), ..wish };
+                                            match find_audio(&innertube, &first, &last, &song, &wish).await {
+                                                Ok(Audio::Module(found)) => {
+                                                    if library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
+                                                        let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
+                                                    }
+                                                    Ok(start_module_stream(&innertube, &song.id, found))
+                                                }
+                                                Ok(Audio::YouTube(id, info)) => {
+                                                    let playable = start_youtube_stream(&innertube, id, info, &wish);
+                                                    crate::video_sync::remember_audio(&song.id, &playable.buffer, playable.duration);
+                                                    Ok(playable)
+                                                }
+                                                Err(reason) => Err(reason),
+                                            }
                                         }
-                                    }
+                                    };
                                     Some(Reply::Stream { song_id, handoff, result })
                                 }
-                                Request::PlayFrom { song, module, high_quality } => {
-                                    let result = play_from(&innertube, &module, &song, high_quality).await;
+                                Request::PlayFrom { song, module, wish } => {
+                                    let result = play_from(&innertube, &module, &song, &wish).await;
                                     if let (Ok(_), Ok(mut picks)) = (&result, picks.lock()) {
                                         picks.insert(song.id.clone(), module.id.clone());
                                     }
                                     Some(Reply::PlayFrom { song_id: song.id, from: module.id, result })
                                 }
-                                Request::DownloadSong { song, high_quality } => {
+                                Request::DownloadSong { song, wish } => {
                                     let song = downloads::original_song(song);
                                     if let Some((generation, cancelled)) = downloads.begin(song.clone()) {
                                         wake();
@@ -772,7 +817,8 @@ impl Backend {
                                                 let _permit = download_gate.acquire().await.map_err(|e| e.to_string())?;
                                                 let lyrics = usual_lyrics(&song, &innertube, &lyrics, &library, &mods, false);
                                                 let cover = download_song_cover(&innertube, &song, &cover_gate);
-                                                save_download(&innertube, &downloads, &song, generation, high_quality, &wake, lyrics, cover).await
+                                                let sources = modules::around_youtube(&mods.read().await, None);
+                                                save_download(&innertube, &downloads, &song, generation, &sources, &wish, &wake, lyrics, cover).await
                                             } => Some(result),
                                         };
                                         if let Some(Err(error)) = done {
@@ -792,7 +838,7 @@ impl Backend {
                                     }
                                     None
                                 }
-                                Request::DownloadPlaylist { mut playlist, continuation, high_quality } => {
+                                Request::DownloadPlaylist { mut playlist, continuation, wish } => {
                                     if !append_playlist_pages(&innertube, &mut playlist.songs, continuation).await {
                                         Some(Reply::Toast("Couldn't load the whole playlist. Try again.".into()))
                                     } else {
@@ -812,7 +858,7 @@ impl Backend {
                                             Some(Reply::Toast("Couldn't save this playlist in Downloads.".into()))
                                         } else {
                                             for song in supported {
-                                                let _ = requests.send(Request::DownloadSong { song, high_quality });
+                                                let _ = requests.send(Request::DownloadSong { song, wish: wish.clone() });
                                             }
                                             wake();
                                             if let Some(url) = art {
@@ -905,14 +951,6 @@ impl Backend {
                                     }
                                     None
                                 }
-                                Request::SetPlaylistCover { playlist_id, cover } => {
-                                    library.reload().await;
-                                    library.set_playlist_cover(&playlist_id, cover).await?;
-                                    if lib_outgoing.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
-                                        wake();
-                                    }
-                                    None
-                                }
                                 Request::SaveFromDevice(song) => {
                                     let device = song.source.as_deref().and_then(|s| s.strip_prefix("link:")).unwrap_or_default().to_string();
                                     let note = link.save_file(&device, &song).await.unwrap_or_else(|e| e);
@@ -925,10 +963,6 @@ impl Backend {
                                 Request::PickPicture => {
                                     let picked = crate::system::pick_file("Choose a playlist cover", "Pictures", &["png", "jpg", "jpeg", "webp"]).await;
                                     picked.map(Reply::PickedPicture)
-                                }
-                                Request::PickPlaylistCover { playlist_id } => {
-                                    pick_and_save_cover(&library, &playlist_id, &lib_outgoing, &wake).await;
-                                    None
                                 }
                                 Request::Playlist(edit) => {
                                     let note = match edit {
@@ -1419,13 +1453,81 @@ impl Backend {
                                     .await;
                                     None
                                 }
-                                Request::VideoStream { song, high_quality } => {
+                                Request::VideoStream { song, high_quality, skip, unhide } => {
                                     let song_id = song.id.clone();
-                                    let stream = match innertube.find_music_video_id(&song).await {
-                                        Some(vid) => innertube.video_stream(&vid, high_quality).await.ok(),
+                                    let dir = library.data_dir();
+                                    if unhide {
+                                        crate::video_memory::unblock(&dir, &song_id);
+                                    }
+                                    if let Some(video) = skip {
+                                        crate::video_memory::block(&dir, &song_id, &video);
+                                    }
+                                    let blocked = crate::video_memory::blocked(&dir, &song_id);
+                                    let hidden = blocked.len();
+                                    // which video goes with a song is asked every time: youtube's answer changes, and a
+                                    // stage one time and the music video the next is part of the fun
+                                    let found_id = innertube.find_music_video_id(&song, &blocked).await;
+                                    // lining the video's sound up with the song starts right away, beside fetching
+                                    // the picture; the cover stays up until the first answer is in, so the picture
+                                    // first shows already in step
+                                    if let Some(video_id) = found_id.clone() {
+                                        let (it, out, wk, sid, dir) = (innertube.clone(), outgoing.clone(), wake.clone(), song_id.clone(), dir.clone());
+                                        tokio::spawn(async move {
+                                            let send = |offsets: Option<Vec<(f64, f64)>>| {
+                                                if out.send(Reply::VideoOffset { song_id: sid.clone(), video_id: video_id.clone(), offsets }).is_ok() {
+                                                    wk();
+                                                }
+                                            };
+                                            // a video that is the song itself is already in step
+                                            if sid == video_id {
+                                                return send(Some(vec![(0.0, 0.0)]));
+                                            }
+                                            // lined up before: nothing to download
+                                            let before = crate::video_memory::lined_up(&dir, &sid, &video_id);
+                                            if let Some(line) = before.as_ref() {
+                                                send(line.offsets.clone());
+                                                if line.whole || line.offsets.is_none() {
+                                                    return;
+                                                }
+                                            }
+                                            let first = match before.and_then(|line| line.offsets) {
+                                                Some(points) => points,
+                                                None => match crate::video_sync::quick_offset(&it, &sid, &video_id).await {
+                                                    crate::video_sync::Sync::Matched(points) => points,
+                                                    crate::video_sync::Sync::NotTheSong => {
+                                                        crate::video_memory::remember_lined_up(&dir, &sid, &video_id, None, true);
+                                                        return send(None);
+                                                    }
+                                                    crate::video_sync::Sync::Unknown => return,
+                                                },
+                                            };
+                                            send(Some(first.clone()));
+                                            crate::video_memory::remember_lined_up(&dir, &sid, &video_id, Some(first.clone()), false);
+                                            // then the whole of both once, for a cut in the middle of the video
+                                            if let Some(points) = crate::video_sync::full_offsets(&it, &sid, &video_id).await {
+                                                let same = points.len() == 1 && (points[0].1 - first[0].1).abs() < 0.05;
+                                                if !same {
+                                                    send(Some(points.clone()));
+                                                }
+                                                crate::video_memory::remember_lined_up(&dir, &sid, &video_id, Some(if same { first } else { points }), true);
+                                            }
+                                        });
+                                    }
+                                    let found = found_id.is_some();
+                                    let stream = match found_id {
+                                        Some(vid) => {
+                                            let mut got = innertube.video_stream(&vid, high_quality).await;
+                                            // youtube sometimes holds links back for a moment after many asks, and a second try a
+                                            // few seconds on usually gets one
+                                            if got.is_err() {
+                                                tokio::time::sleep(VIDEO_RETRY_AFTER).await;
+                                                got = innertube.video_stream(&vid, high_quality).await;
+                                            }
+                                            got.ok()
+                                        }
                                         None => None,
                                     };
-                                    Some(Reply::VideoStream { song_id, stream })
+                                    Some(Reply::VideoStream { song_id, found, hidden, stream })
                                 }
                                 Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
                                 Request::ModuleCatalog => Some(Reply::ModuleCatalog(modules::catalog(&innertube.http).await)),
@@ -1587,24 +1689,24 @@ impl Backend {
     }
 
     // fresh skips the link youtube gave last time, for a retry after it stopped working
-    pub fn stream(&self, song: &SongItem, high_quality: bool, fresh: bool) {
-        self.stream_for_handoff(song, high_quality, fresh, None);
+    pub fn stream(&self, song: &SongItem, wish: Wish, fresh: bool) {
+        self.stream_for_handoff(song, wish, fresh, None);
     }
 
-    pub fn stream_for_handoff(&self, song: &SongItem, high_quality: bool, fresh: bool, handoff: Option<String>) {
-        let _ = self.requests.send(Request::Stream { song: song.clone(), high_quality, fresh, handoff });
+    pub fn stream_for_handoff(&self, song: &SongItem, wish: Wish, fresh: bool, handoff: Option<String>) {
+        let _ = self.requests.send(Request::Stream { song: song.clone(), wish, fresh, handoff });
     }
 
-    pub(crate) fn play_from(&self, song: SongItem, module: Module, high_quality: bool) {
-        let _ = self.requests.send(Request::PlayFrom { song, module, high_quality });
+    pub(crate) fn play_from(&self, song: SongItem, module: Module, wish: Wish) {
+        let _ = self.requests.send(Request::PlayFrom { song, module, wish });
     }
 
-    pub(crate) fn download_song(&self, song: SongItem, high_quality: bool) {
-        let _ = self.requests.send(Request::DownloadSong { song, high_quality });
+    pub(crate) fn download_song(&self, song: SongItem, wish: Wish) {
+        let _ = self.requests.send(Request::DownloadSong { song, wish });
     }
 
-    pub(crate) fn download_playlist(&self, playlist: DownloadPlaylist, continuation: Option<String>, high_quality: bool) {
-        let _ = self.requests.send(Request::DownloadPlaylist { playlist, continuation, high_quality });
+    pub(crate) fn download_playlist(&self, playlist: DownloadPlaylist, continuation: Option<String>, wish: Wish) {
+        let _ = self.requests.send(Request::DownloadPlaylist { playlist, continuation, wish });
     }
 
     pub(crate) fn retry_download_lyrics(&self, song_id: Option<String>) {
@@ -1687,10 +1789,6 @@ impl Backend {
         let _ = self.requests.send(Request::Library);
     }
 
-    pub fn set_playlist_cover(&self, playlist_id: String, cover: Option<String>) {
-        let _ = self.requests.send(Request::SetPlaylistCover { playlist_id, cover });
-    }
-
     pub fn save_from_device(&self, song: SongItem) {
         let _ = self.requests.send(Request::SaveFromDevice(song));
     }
@@ -1703,10 +1801,6 @@ impl Backend {
     // asks for the list of speakers, which comes back as an outputs reply
     pub fn outputs(&self) {
         let _ = self.requests.send(Request::Outputs);
-    }
-
-    pub fn pick_playlist_cover(&self, playlist_id: String) {
-        let _ = self.requests.send(Request::PickPlaylistCover { playlist_id });
     }
 
     pub fn playlist(&self, edit: PlaylistEdit) {
@@ -1919,7 +2013,17 @@ impl Backend {
     }
 
     pub fn video_stream(&self, song: SongItem, high_quality: bool) {
-        let _ = self.requests.send(Request::VideoStream { song, high_quality });
+        let _ = self.requests.send(Request::VideoStream { song, high_quality, skip: None, unhide: false });
+    }
+
+    // looks for another video for the song, and never shows this one with it again
+    pub fn video_stream_without(&self, song: SongItem, high_quality: bool, video_id: String) {
+        let _ = self.requests.send(Request::VideoStream { song, high_quality, skip: Some(video_id), unhide: false });
+    }
+
+    // lets the videos put away for the song show again, and looks for one
+    pub fn video_stream_unhidden(&self, song: SongItem, high_quality: bool) {
+        let _ = self.requests.send(Request::VideoStream { song, high_quality, skip: None, unhide: true });
     }
 
     pub fn profile(&self, edit: ProfileEdit) {
@@ -2129,49 +2233,21 @@ fn song_count_label(count: usize) -> String {
     crate::i18n::tr(words.into()).into_owned()
 }
 
-// asks the user for a picture, crops it to a 720px square in playlist_covers, and updates the library
-async fn pick_and_save_cover(library: &Library, playlist_id: &str, out: &mpsc::Sender<LibraryReply>, wake: &Wake) {
-    let Some(source) = crate::system::pick_file("Choose a playlist cover", "Pictures", &["png", "jpg", "jpeg", "webp"]).await else { return };
-    let covers_dir = library.covers_dir();
-    let pid = playlist_id.to_string();
-    let saved = tokio::task::spawn_blocking(move || save_picked_cover(&covers_dir, &pid, &source))
-        .await
-        .unwrap_or_else(|_| Err("Couldn't save that picture. Try again.".into()));
-    let result = match saved {
-        Ok(path) => {
-            library.reload().await;
-            library.set_playlist_cover(playlist_id, Some(path)).await
-        }
-        Err(message) => Err(message),
-    };
-    match result {
-        Ok(_) => {
-            if out.send(LibraryReply::Snapshot(library.snapshot().await)).is_ok() {
-                wake();
-            }
-        }
-        Err(message) => {
-            if out.send(LibraryReply::CoverError(message)).is_ok() {
-                wake();
-            }
-        }
-    }
-}
-
 // sets a chosen cover, cropping and saving a picked picture first, and hands back what to tell the listener if the picture didn't work
 async fn apply_cover(library: &Library, playlist_id: &str, pick: CoverPick) -> Option<String> {
     let cover = match pick {
-        CoverPick::Style(key) => key,
+        CoverPick::Style(key) => Some(key),
+        CoverPick::Songs => None,
         CoverPick::Picture(source) => {
             let (covers_dir, pid) = (library.covers_dir(), playlist_id.to_string());
             let saved = tokio::task::spawn_blocking(move || save_picked_cover(&covers_dir, &pid, &source)).await;
             match saved.unwrap_or_else(|_| Err("Couldn't save that picture. Try again.".into())) {
-                Ok(path) => path,
+                Ok(path) => Some(path),
                 Err(message) => return Some(message),
             }
         }
     };
-    library.set_playlist_cover(playlist_id, Some(cover)).await.err()
+    library.set_playlist_cover(playlist_id, cover).await.err()
 }
 
 // center-crops a picked image to a 720px square jpeg under playlist_covers, matching the phone's export size
@@ -2331,6 +2407,7 @@ async fn linked_or_local(link: &Arc<LinkHub>, local: &LocalMusic, song: &SongIte
         media_id: song.id.clone(),
         device: None,
     };
+    crate::video_sync::remember_audio(&song.id, &buffer, duration);
     Some(Ok(Playable { buffer, duration, loudness_db: None, meta }))
 }
 
@@ -2353,22 +2430,35 @@ async fn start_device_stream(link: &Arc<LinkHub>, device_id: &str, song: &SongIt
     };
     let buffer = StreamBuffer::new();
     tokio::spawn(download_from_device(link.clone(), device_id.to_string(), path, url, buffer.clone()));
+    crate::video_sync::remember_audio(&song.id, &buffer, duration);
     Ok(Playable { buffer, duration, loudness_db: None, meta })
 }
 
 // a module's stream downloads the same way as youtube's, it just never asks youtube for a fresh link
 fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules::Found) -> Playable {
-    let provider = if found.module.is_empty() { "Module".into() } else { found.module.clone() };
-    let codec = if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() };
     let buffer = StreamBuffer::new();
     let duration = found.seconds.map(|length| length as f64);
-    let meta = StreamMeta { provider, codec: codec.clone(), sample_rate: found.sample_rate, media_id: song_id.to_string(), ..StreamMeta::default() };
+    let meta = module_meta(song_id, &found);
+    crate::video_sync::remember_audio(song_id, &buffer, duration);
     if let Some(pieces) = found.pieces {
         tokio::spawn(download_pieces(innertube.play_http(), pieces, found.start, buffer.clone()));
         return Playable { buffer, duration, loudness_db: None, meta };
     }
-    let info = StreamInfo {
-        url: found.url,
+    let info = module_link(found.url, meta.codec.clone());
+    tokio::spawn(download(innertube.clone(), song_id.to_string(), Wish::default(), info, buffer.clone()));
+    Playable { buffer, duration, loudness_db: None, meta }
+}
+
+fn module_meta(song_id: &str, found: &modules::Found) -> StreamMeta {
+    let provider = if found.module.is_empty() { "Module".into() } else { found.module.clone() };
+    let codec = if found.format.is_empty() { "MODULE".into() } else { found.format.to_uppercase() };
+    StreamMeta { provider, codec, sample_rate: found.sample_rate, media_id: song_id.to_string(), ..StreamMeta::default() }
+}
+
+// a source's link as the same thing youtube gives, one that never runs out so nobody asks for a fresh one
+fn module_link(url: String, codec: String) -> StreamInfo {
+    StreamInfo {
+        url,
         proxy_url: String::new(),
         headers: Default::default(),
         codec,
@@ -2382,9 +2472,7 @@ fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules
         content_length: None,
         mime_type: None,
         patched_init: None,
-    };
-    tokio::spawn(download(innertube.clone(), song_id.to_string(), false, info, buffer.clone()));
-    Playable { buffer, duration, loudness_db: None, meta }
+    }
 }
 
 // joined in order the pieces are one ordinary file, so the decoder never knows the difference
@@ -2405,33 +2493,57 @@ fn classify_stream_error(reason: &str) -> String {
     if lower.contains("not a bot") {
         return "YouTube is checking this isn't a bot. Try again in a moment.".into();
     }
-    if lower.contains("sign in") || lower.contains("age") || lower.contains("login_required") {
+    if lower.contains("sign in") || lower.contains("login_required") {
         return "YouTube wants you signed in to play this one, so it was skipped.".into();
     }
     if lower.contains("network error") || lower.contains("dns") || lower.contains("timed out") {
         return "Couldn't reach YouTube. Check your connection and try again.".into();
     }
+    if is_gone(&lower) {
+        return "YouTube doesn't have this song here any more.".into();
+    }
     "YouTube wouldn't hand over this song. Try again in a moment.".into()
 }
 
-async fn youtube_audio(innertube: &InnerTube, song_id: &str, high_quality: bool) -> Result<StreamInfo, String> {
+// every client was told the song is taken down or blocked in this country, so asking again won't help
+fn is_gone(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("not available") || lower.contains("unavailable") || lower.contains("been removed")
+}
+
+// the song's audio and the id it really came from, which is another upload of it when youtube no longer has this one
+async fn youtube_audio(innertube: &InnerTube, song: &SongItem, wish: &Wish) -> Result<(String, StreamInfo), String> {
+    let reason = match youtube_link(innertube, &song.id, wish).await {
+        Ok(info) => return Ok((song.id.clone(), info)),
+        Err(reason) => reason,
+    };
+    if is_gone(&reason) {
+        for id in innertube.other_uploads(song).await {
+            if let Ok(info) = youtube_link(innertube, &id, wish).await {
+                crate::diag::log(&format!("playing {id} in place of {}", song.id));
+                return Ok((id, info));
+            }
+        }
+    }
+    Err(classify_stream_error(&reason))
+}
+
+// a link to one id's audio, or youtube's own words for why there isn't one
+async fn youtube_link(innertube: &InnerTube, song_id: &str, wish: &Wish) -> Result<StreamInfo, String> {
     // youtube's player answer sometimes never comes, and past this saying so beats a song that silently never starts
-    let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await;
+    let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, wish)).await;
     let info = match asked {
         Ok(Ok(info)) => info,
         Ok(Err(reason)) => {
             // youtube's own words go to the log, since the popup only says it in plain terms
             crate::diag::log(&format!("no link for {song_id}: {reason}"));
-            return Err(classify_stream_error(&reason));
+            return Err(reason);
         }
         Err(_) => {
             crate::diag::log(&format!("no link for {song_id}: youtube didn't answer within {} seconds", STREAM_TIMEOUT.as_secs()));
-            return Err("YouTube took too long to answer. Check your connection and try again.".into());
+            return Err("timed out".into());
         }
     };
-    if info.codec != "AAC" && info.codec != "Opus" {
-        return Err("This song comes in a format the app can't play yet.".into());
-    }
     Ok(info)
 }
 
@@ -2450,17 +2562,23 @@ fn youtube_meta(song_id: &str, info: &StreamInfo) -> StreamMeta {
 }
 
 // asks youtube where the song lives and starts downloading it, answering as soon as the first bytes can
-async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: bool) -> Result<Playable, String> {
-    let info = youtube_audio(innertube, song_id, high_quality).await?;
+async fn start_stream(innertube: &Arc<InnerTube>, song: &SongItem, wish: &Wish) -> Result<Playable, String> {
+    let (id, info) = youtube_audio(innertube, song, wish).await?;
+    let playable = start_youtube_stream(innertube, id, info, wish);
+    crate::video_sync::remember_audio(&song.id, &playable.buffer, playable.duration);
+    Ok(playable)
+}
+
+fn start_youtube_stream(innertube: &Arc<InnerTube>, id: String, info: StreamInfo, wish: &Wish) -> Playable {
     let buffer = StreamBuffer::new();
     let (duration, loudness_db) = (info.approx_duration, info.loudness_db);
-    let meta = youtube_meta(song_id, &info);
-    tokio::spawn(download(innertube.clone(), song_id.to_string(), high_quality, info, buffer.clone()));
-    Ok(Playable { buffer, duration, loudness_db, meta })
+    let meta = youtube_meta(&id, &info);
+    tokio::spawn(download(innertube.clone(), id, wish.clone(), info, buffer.clone()));
+    Playable { buffer, duration, loudness_db, meta }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn save_download(innertube: &InnerTube, downloads: &Downloads, song: &SongItem, generation: u64, high_quality: bool, wake: &Wake, lyrics: impl std::future::Future<Output = Option<Lyrics>>, cover: impl std::future::Future<Output = Option<Vec<u8>>>) -> Result<(), String> {
+async fn save_download(innertube: &InnerTube, downloads: &Downloads, song: &SongItem, generation: u64, sources: &(Vec<Module>, Vec<Module>), wish: &Wish, wake: &Wake, lyrics: impl std::future::Future<Output = Option<Lyrics>>, cover: impl std::future::Future<Output = Option<Vec<u8>>>) -> Result<(), String> {
     let save_error = |_| "Couldn't save the downloaded audio.".to_string();
     let pending = downloads.pending(generation).map_err(save_error)?;
     let report = |bytes, total| {
@@ -2468,11 +2586,20 @@ async fn save_download(innertube: &InnerTube, downloads: &Downloads, song: &Song
         wake();
     };
     let audio = async {
-        let info = youtube_audio(innertube, &song.id, high_quality).await?;
-        let meta = youtube_meta(&song.id, &info);
-        let duration = info.approx_duration;
+        let found = find_audio(innertube, &sources.0, &sources.1, song, wish).await?;
         let mut file = FileTarget::new(std::fs::File::create(pending.audio()).map_err(save_error)?, &report);
-        transfer_audio(innertube, &song.id, high_quality, info, &mut Transfer::File(&mut file)).await?;
+        let (meta, duration) = match found {
+            Audio::YouTube(id, info) => {
+                let about = (youtube_meta(&song.id, &info), info.approx_duration);
+                transfer_audio(innertube, &id, wish, info, &mut Transfer::File(&mut file)).await?;
+                about
+            }
+            Audio::Module(found) => {
+                let about = (module_meta(&song.id, &found), found.seconds.map(|length| length as f64));
+                save_module_audio(innertube, &song.id, found, &mut file).await?;
+                about
+            }
+        };
         file.file.sync_all().map_err(save_error)?;
         let bytes = file.bytes;
         drop(file);
@@ -2495,9 +2622,28 @@ async fn save_download(innertube: &InnerTube, downloads: &Downloads, song: &Song
     downloads.commit(song, generation, &pending, &meta, duration, bytes).map_err(save_error)
 }
 
+// a source's song straight to the file, whether it comes whole or in pieces
+async fn save_module_audio(innertube: &InnerTube, song_id: &str, found: modules::Found, file: &mut FileTarget<'_>) -> Result<(), String> {
+    let codec = found.format.to_uppercase();
+    let Some(pieces) = found.pieces else {
+        return transfer_audio(innertube, song_id, &Wish::default(), module_link(found.url, codec), &mut Transfer::File(file)).await;
+    };
+    file.total = Some(pieces.size);
+    let mut is_written = file.write(&found.start).is_ok();
+    let is_whole = modules::dash::fetch(innertube.play_http(), pieces.urls, |bytes| {
+        is_written = is_written && file.write(bytes).is_ok();
+        is_written
+    }).await;
+    match (is_whole, is_written) {
+        (true, _) => Ok(()),
+        (false, false) => Err("Couldn't write the downloaded audio to disk.".into()),
+        (false, true) => Err("The audio download was interrupted.".into()),
+    }
+}
+
 // the whole song a chunk at a time into the buffer the decoder reads from, a link that stops working is swapped for a fresh one and the download carries on from the same byte
-async fn download(innertube: Arc<InnerTube>, song_id: String, high_quality: bool, info: StreamInfo, buffer: Arc<StreamBuffer>) {
-    let ok = transfer_audio(&innertube, &song_id, high_quality, info, &mut Transfer::Stream(&buffer)).await.is_ok();
+async fn download(innertube: Arc<InnerTube>, song_id: String, wish: Wish, info: StreamInfo, buffer: Arc<StreamBuffer>) {
+    let ok = transfer_audio(&innertube, &song_id, &wish, info, &mut Transfer::Stream(&buffer)).await.is_ok();
     buffer.finish(ok);
 }
 
@@ -2529,7 +2675,7 @@ impl Transfer<'_, '_> {
     }
 }
 
-async fn transfer_audio(innertube: &InnerTube, song_id: &str, high_quality: bool, mut info: StreamInfo, target: &mut Transfer<'_, '_>) -> Result<(), String> {
+async fn transfer_audio(innertube: &InnerTube, song_id: &str, wish: &Wish, mut info: StreamInfo, target: &mut Transfer<'_, '_>) -> Result<(), String> {
     let mut at = 0u64;
     let mut total: Option<u64> = None;
     let mut refreshes = 0;
@@ -2559,7 +2705,7 @@ async fn transfer_audio(innertube: &InnerTube, song_id: &str, high_quality: bool
             if refreshes < MAX_REFRESHES && info.expires_at_unix > 0 {
                 refreshes += 1;
                 innertube.invalidate_stream(song_id).await;
-                if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await {
+                if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, wish)).await {
                     if fresh.codec == info.codec {
                         info = fresh;
                         continue;
@@ -2689,29 +2835,57 @@ async fn download_from_device(link: Arc<LinkHub>, device_id: String, path: Strin
 }
 
 // a cover kept inside a song file on this computer or on a paired phone, none for a web url, and an empty answer when the file has no picture or the phone is away
+// where a song's audio was found
+enum Audio {
+    Module(modules::Found),
+    YouTube(String, StreamInfo),
+}
+
+// the sources above youtube music get the first go and the ones under it step in when youtube can't, unless the best liked format is to be found wherever it is
+async fn find_audio(innertube: &InnerTube, first: &[Module], last: &[Module], song: &SongItem, wish: &Wish) -> Result<Audio, String> {
+    if wish.compares && !(first.is_empty() && last.is_empty()) {
+        if let Some(found) = best_liked(innertube, first, last, song, wish).await {
+            return Ok(Audio::Module(found));
+        }
+        return youtube_audio(innertube, song, wish).await.map(|(id, info)| Audio::YouTube(id, info));
+    }
+    if let Some(found) = first_with(innertube, first, song).await {
+        return Ok(Audio::Module(found));
+    }
+    match youtube_audio(innertube, song, wish).await {
+        Ok((id, info)) => Ok(Audio::YouTube(id, info)),
+        Err(reason) => first_with(innertube, last, song).await.map(Audio::Module).ok_or(reason),
+    }
+}
+
 // the song from the first of these sources that has it
-async fn module_stream(innertube: &Arc<InnerTube>, library: &Library, outgoing: &mpsc::Sender<Reply>, sources: &[Module], song: &SongItem) -> Option<Playable> {
+async fn first_with(innertube: &InnerTube, sources: &[Module], song: &SongItem) -> Option<modules::Found> {
     let mut names = Names::default();
     for module in sources {
-        let found = match names.find(innertube, module, song).await {
-            Ok(found) => found,
-            Err(reason) => {
-                crate::diag::log(&format!("{} was skipped for {}, {reason}", module.name, song.id));
-                continue;
-            }
-        };
-        if library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
-            let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
+        match names.find(innertube, module, song).await {
+            Ok(found) => return Some(found),
+            Err(reason) => crate::diag::log(&format!("{} was skipped for {}, {reason}", module.name, song.id)),
         }
-        return Some(start_module_stream(innertube, &song.id, found));
     }
     None
 }
 
+// every source is asked at once, and one of them only wins when its format is liked better than what youtube has, or as much by a source that sits above it
+async fn best_liked(innertube: &InnerTube, first: &[Module], last: &[Module], song: &SongItem, wish: &Wish) -> Option<modules::Found> {
+    let asked = first.iter().map(|module| (module, true)).chain(last.iter().map(|module| (module, false))).map(|(module, is_above)| async move {
+        let found = tokio::time::timeout(COMPARE_TIMEOUT, Names::default().find(innertube, module, song)).await;
+        found.ok()?.ok().map(|found| (wish.rank(Format::of(&found.format)), !is_above, found))
+    });
+    let youtube = (wish.youtube_rank(), false);
+    let found: Vec<_> = join_all(asked).await.into_iter().flatten().collect();
+    // min by key keeps the first of equals, so the order of the sources settles a tie
+    found.into_iter().filter(|(rank, is_below, _)| (*rank, *is_below) <= youtube).min_by_key(|(rank, is_below, _)| (*rank, *is_below)).map(|(_, _, found)| found)
+}
+
 // one source and nobody else
-async fn play_from(innertube: &Arc<InnerTube>, module: &Module, song: &SongItem, high_quality: bool) -> Result<Playable, String> {
+async fn play_from(innertube: &Arc<InnerTube>, module: &Module, song: &SongItem, wish: &Wish) -> Result<Playable, String> {
     if module.id == modules::built_in::YOUTUBE_MUSIC {
-        return start_stream(innertube, &song.id, high_quality).await;
+        return start_stream(innertube, song, wish).await;
     }
     let found = Names { any_length: true, ..Names::default() }.find(innertube, module, song).await?;
     Ok(start_module_stream(innertube, &song.id, found))
@@ -2883,8 +3057,20 @@ fn local_image_path(url: &str) -> Option<PathBuf> {
 
 // a cover that never answers would sit loading forever, so past the timeout it's given up on like any failed one
 async fn fetch_bytes(innertube: &InnerTube, url: &str) -> Option<Vec<u8>> {
-    let response = innertube.http.get(url).timeout(IMAGE_TIMEOUT).send().await.ok()?.error_for_status().ok()?;
-    Some(response.bytes().await.ok()?.to_vec())
+    for attempt in 1..=IMAGE_TRIES {
+        match innertube.http.get(url).timeout(IMAGE_TIMEOUT).send().await {
+            // one that isn't there won't be there the next time either
+            Ok(answer) if answer.status().is_client_error() && answer.status().as_u16() != 429 => return None,
+            Ok(answer) if answer.status().is_success() => {
+                if let Ok(bytes) = answer.bytes().await {
+                    return Some(bytes.to_vec());
+                }
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(250 * attempt as u64)).await;
+    }
+    None
 }
 
 // decoded, cropped to fill covers or aspect fitted for transparent wordmarks, analysed and premultiplied off the main thread
@@ -3278,6 +3464,10 @@ mod tests {
         assert_eq!(
             classify_stream_error("VISIONOS: only serves the start of the song"),
             "YouTube wouldn't hand over this song. Try again in a moment."
+        );
+        assert_eq!(
+            classify_stream_error("VISIONOS: This video is not available, IOS_PRODUCER: This video is not available"),
+            "YouTube doesn't have this song here any more."
         );
     }
 

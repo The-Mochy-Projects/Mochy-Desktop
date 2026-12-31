@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "mochy-native"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -2782,6 +2782,7 @@ dependencies = [
  "cosmic-text",
  "cpal",
  "etagere",
+ "futures-util",
  "image",
  "ksni",
  "lindera",
@@ -2792,6 +2793,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pinyin",
  "pollster",
+ "realfft",
  "reqwest",
  "resvg",
  "rfd",

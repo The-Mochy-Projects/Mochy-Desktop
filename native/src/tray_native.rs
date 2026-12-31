@@ -1,5 +1,8 @@
-// the windows tray icon and its menu, so mochy can keep playing with the window closed
-// the icon lives on the main thread, where winit's win32 message loop delivers its clicks
+// Windows notification area and macOS status menu, owned by winit's main thread.
+
+#[cfg(target_os = "macos")]
+#[path = "mac_menu.rs"]
+mod mac_menu;
 
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -13,11 +16,15 @@ const ID_TOGGLE: &str = "mochy-toggle";
 const ID_PLAY: &str = "mochy-play";
 const ID_NEXT: &str = "mochy-next";
 const ID_PREV: &str = "mochy-prev";
+const ID_SETTINGS: &str = "mochy-settings";
 const ID_QUIT: &str = "mochy-quit";
 
 pub struct TrayService {
     // none when the icon couldn't be made, which keeps is_online false so closing still quits
     icon: Option<TrayIcon>,
+    #[cfg(target_os = "macos")]
+    app_menu: Option<mac_menu::AppMenu>,
+    visible: std::cell::Cell<bool>,
     cmd_rx: Receiver<TrayCommand>,
 }
 
@@ -28,12 +35,9 @@ impl TrayService {
         let (tx, wake_click) = (cmd_tx.clone(), wake.clone());
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             let cmd = match event {
-                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
-                    TrayCommand::ToggleWindow(None)
-                }
-                TrayIconEvent::Click { button: MouseButton::Middle, button_state: MouseButtonState::Up, .. } => {
-                    TrayCommand::PlayPause
-                }
+                #[cfg(windows)]
+                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => TrayCommand::ToggleWindow(None),
+                TrayIconEvent::Click { button: MouseButton::Middle, button_state: MouseButtonState::Up, .. } => TrayCommand::PlayPause,
                 _ => return,
             };
             if tx.send(cmd).is_ok() {
@@ -47,7 +51,14 @@ impl TrayService {
                 ID_PLAY => TrayCommand::PlayPause,
                 ID_NEXT => TrayCommand::Next,
                 ID_PREV => TrayCommand::Previous,
+                ID_SETTINGS => TrayCommand::Settings,
                 ID_QUIT => TrayCommand::Quit,
+                #[cfg(target_os = "macos")]
+                id => match mac_menu::command(id) {
+                    Some(command) => command,
+                    None => return,
+                },
+                #[cfg(windows)]
                 _ => return,
             };
             if cmd_tx.send(cmd).is_ok() {
@@ -56,19 +67,30 @@ impl TrayService {
         })));
 
         let icon = load_icon().and_then(|icon| {
-            TrayIconBuilder::new()
-                .with_icon(icon)
+            #[cfg(target_os = "macos")]
+            let builder = TrayIconBuilder::new().with_icon_templated(icon);
+            #[cfg(windows)]
+            let builder = TrayIconBuilder::new().with_icon(icon);
+            builder
                 .with_tooltip(format_tooltip(&initial))
                 .with_menu(Box::new(build_menu(&initial)))
-                .with_menu_on_left_click(false)
+                .with_menu_on_left_click(cfg!(target_os = "macos"))
                 .build()
                 .ok()
         });
-        Self { icon, cmd_rx }
+        let service = Self {
+            icon, cmd_rx, visible: std::cell::Cell::new(true),
+            #[cfg(target_os = "macos")]
+            app_menu: mac_menu::AppMenu::install(&initial).map_err(|e| eprintln!("Mochy menu: {e}")).ok(),
+        };
+        if initial.hide_icon {
+            service.publish(initial);
+        }
+        service
     }
 
     pub fn is_online(&self) -> bool {
-        self.icon.is_some()
+        self.icon.is_some() && self.visible.get()
     }
 
     pub fn poll_commands(&mut self) -> impl Iterator<Item = TrayCommand> + '_ {
@@ -76,7 +98,17 @@ impl TrayService {
     }
 
     pub fn publish(&self, snapshot: TraySnapshot) {
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.app_menu {
+            menu.update(&snapshot);
+        }
         let Some(icon) = &self.icon else { return };
+        if snapshot.hide_icon == self.visible.get() && icon.set_visible(!snapshot.hide_icon).is_ok() {
+            self.visible.set(!snapshot.hide_icon);
+        }
+        if !self.visible.get() {
+            return;
+        }
         icon.set_menu(Some(Box::new(build_menu(&snapshot))));
         let _ = icon.set_tooltip(Some(format_tooltip(&snapshot)));
     }
@@ -89,13 +121,12 @@ impl Drop for TrayService {
     }
 }
 
-// the exe's own icon, which build.rs embeds from assets/app-icons/icon.ico as resource 1
+// The same transparent white mark as the Linux tray. AppKit tints the alpha
+// mask automatically, including when the menu bar switches appearance.
 fn load_icon() -> Option<Icon> {
-    Icon::from_resource(1, None).ok().or_else(|| {
-        let decoded = image::load_from_memory(include_bytes!("../assets/app-icons/128x128@2x.png")).ok()?.to_rgba8();
-        let (width, height) = decoded.dimensions();
-        Icon::from_rgba(decoded.into_raw(), width, height).ok()
-    })
+    let decoded = crate::own_pictures::drawn(include_bytes!("../assets/icons/mochy.svg"), if cfg!(windows) { 32 } else { 36 })?.into_rgba8();
+    let (width, height) = decoded.dimensions();
+    Icon::from_rgba(decoded.into_raw(), width, height).ok()
 }
 
 fn build_menu(s: &TraySnapshot) -> Menu {
@@ -113,6 +144,7 @@ fn build_menu(s: &TraySnapshot) -> Menu {
     let _ = menu.append(&MenuItem::with_id(ID_NEXT, crate::i18n::tr_str("Next"), s.can_control && s.can_next, None));
     let _ = menu.append(&MenuItem::with_id(ID_PREV, crate::i18n::tr_str("Previous"), s.can_control && s.can_prev, None));
     let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&MenuItem::with_id(ID_SETTINGS, crate::i18n::tr_str("Settings"), s.can_control, None));
     let _ = menu.append(&MenuItem::with_id(ID_QUIT, crate::i18n::tr_str("Quit"), true, None));
     menu
 }
@@ -144,6 +176,14 @@ fn format_tooltip(s: &TraySnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_mark_is_white_on_transparency() {
+        let art = crate::own_pictures::drawn(include_bytes!("../assets/icons/mochy.svg"), 36).unwrap().into_rgba8();
+        assert_eq!(art.get_pixel(0, 0)[3], 0);
+        assert!(art.pixels().any(|p| p.0 == [255; 4]));
+        assert!(art.pixels().all(|p| p[3] == 0 || p.0[..3] == [255; 3]));
+    }
 
     #[test]
     fn escape_menu_label_doubles_ampersands() {

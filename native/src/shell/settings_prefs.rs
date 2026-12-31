@@ -3,11 +3,13 @@
 use crate::audio::eq::{Band, BandKind, EqSettings};
 use crate::gfx::BlurQuality;
 use mochy_core::library::AppSettings;
+use mochy_core::youtube::wish::Wish;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Category {
     AudioLab,
+    Quality,
     Playback,
     NowPlaying,
     Behavior,
@@ -23,8 +25,9 @@ pub(crate) enum Category {
 }
 
 impl Category {
-    pub(crate) const ALL: [Category; 13] = [
+    pub(crate) const ALL: [Category; 14] = [
         Category::AudioLab,
+        Category::Quality,
         Category::Playback,
         Category::NowPlaying,
         Category::Behavior,
@@ -41,43 +44,66 @@ impl Category {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::AudioLab => "Audio Lab",
+            Self::AudioLab => "Sound",
+            Self::Quality => "Quality & downloads",
             Self::Playback => "Playback",
-            Self::NowPlaying => "Now playing",
-            Self::Behavior => "App behaviour",
-            Self::Appearance => "Customisation",
-            Self::Storage => "Storage",
-            Self::Devices => "Device integration",
-            Self::Integrations => "Integrations",
+            Self::NowPlaying => "Player & lyrics",
+            Self::Behavior => "General",
+            Self::Appearance => "Look & motion",
+            Self::Storage => "Storage & backup",
+            Self::Devices => "Phones & devices",
+            Self::Integrations => "Connected apps",
             Self::Modules => "Modules",
             Self::Profiles => "Profiles",
-            Self::Local => "Local music",
-            Self::Advanced => "Advanced",
+            Self::Local => if crate::system::MOBILE { "Files on this phone" } else { "Files on this computer" },
+            Self::Advanced => "Start over",
             Self::Import => "Import & sync",
+        }
+    }
+
+    // one plain line under the page's name
+    pub(crate) fn about(self) -> &'static str {
+        match self {
+            Self::AudioLab => "Shape how songs sound and how one leads into the next.",
+            Self::Quality => "How good songs sound, and which formats Mochy goes for first.",
+            Self::Playback => "What happens when a song ends, stops or won't play.",
+            Self::NowPlaying => "How the full player looks and how lyrics read.",
+            Self::Behavior => "Language, the window and updates.",
+            Self::Appearance => "Covers, blur and how things move.",
+            Self::Storage => "What Mochy keeps on this computer, and a copy to keep safe.",
+            Self::Devices => "Play from your phone and move songs between the two.",
+            Self::Integrations => "Show what you play and keep count of it elsewhere.",
+            Self::Modules => "Looks, song sources and small add-ons.",
+            Self::Profiles => "Everyone gets their own library, settings and logins.",
+            Self::Local => "Songs you already have, played right from where they are.",
+            Self::Advanced => "Put things back the way they were.",
+            Self::Import => "Bring playlists and likes over from somewhere else.",
         }
     }
 
     pub(crate) fn icon(self) -> &'static str {
         match self {
-            Self::AudioLab => "volume",
+            Self::AudioLab => "graphicEq",
+            Self::Quality => "download",
             Self::Playback => "play",
             Self::NowPlaying => "lyrics",
-            Self::Behavior => "pointer",
+            Self::Behavior => "settings",
             Self::Appearance => "sparkles",
-            Self::Storage => "download",
-            Self::Devices => "swap",
-            Self::Integrations => "share",
+            Self::Storage => "folderFilled",
+            Self::Devices => "phone",
+            Self::Integrations => "link",
             Self::Modules => "flask",
-            Self::Profiles => "artist",
+            Self::Profiles => "profile",
             Self::Local => "music",
-            Self::Advanced => "settings",
-            Self::Import => "library",
+            Self::Advanced => "repeat",
+            Self::Import => "libraryFilled",
         }
     }
 
     pub(crate) fn from_str(s: &str) -> Option<Self> {
         match s {
-            "audiolab" | "audio" => Some(Self::AudioLab),
+            "audiolab" | "audio" | "sound" => Some(Self::AudioLab),
+            "quality" | "downloads" => Some(Self::Quality),
             "playback" => Some(Self::Playback),
             "nowplaying" | "lyrics" => Some(Self::NowPlaying),
             "behavior" | "behaviour" => Some(Self::Behavior),
@@ -94,62 +120,6 @@ impl Category {
         }
     }
 }
-
-pub(crate) struct SearchEntry {
-    pub title: &'static str,
-    pub keywords: &'static str,
-    pub cat: Category,
-    pub sub: Option<&'static str>,
-}
-
-pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
-    SearchEntry { title: "Equalizer", keywords: "eq bands presets preamp", cat: Category::AudioLab, sub: Some("eq") },
-    SearchEntry { title: "Audio Quality", keywords: "bitrate auto high low stream", cat: Category::AudioLab, sub: Some("quality") },
-    SearchEntry { title: "Even out songs", keywords: "normalize loudness volume", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Pause when muted", keywords: "mute pause", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Save last state", keywords: "remember queue restart", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Keep shuffle on", keywords: "persistent shuffle", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Skip silence", keywords: "trim quiet", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Autoplay", keywords: "endless radio infinite continue", cat: Category::Playback, sub: None },
-    SearchEntry { title: "Crossfade", keywords: "transition gapless fade blend mix audio lab", cat: Category::AudioLab, sub: Some("transition") },
-    SearchEntry { title: "Lyrics source", keywords: "provider auto apple musixmatch lrclib", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Player style", keywords: "square cover edge full player look lyrics fade estilo del reproductor cuadrado de borde a borde", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Discord", keywords: "rich presence status rpc", cat: Category::Integrations, sub: Some("discord") },
-    SearchEntry { title: "Last.fm", keywords: "scrobble lastfm audioscrobbler", cat: Category::Integrations, sub: Some("lastfm") },
-    SearchEntry { title: "ListenBrainz", keywords: "scrobble listenbrainz", cat: Category::Integrations, sub: Some("listenbrainz") },
-    SearchEntry { title: "Modules", keywords: "addon plugin extension source lyrics", cat: Category::Modules, sub: None },
-    SearchEntry { title: "Profiles", keywords: "account people passcode password lock switch", cat: Category::Profiles, sub: None },
-    SearchEntry { title: "Updates", keywords: "update version github release", cat: Category::Advanced, sub: None },
-    SearchEntry { title: "Lyrics text size", keywords: "scale size font", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Romanise lyrics", keywords: "romaji korean hangul pinyin", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Readings in Hangul (Japanese, Chinese)", keywords: "korean hangul pronunciation japanese chinese 한글 발음", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Apple Music animated covers", keywords: "animated covers apple music tidal motion canvas moving background mirror", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "High quality animated covers", keywords: "sharpest best quality hd animated covers motion canvas", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "YouTube video background", keywords: "youtube video music video cover mv", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Distance blur", keywords: "lyrics blur", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "High quality bloom", keywords: "glow bloom lyrics", cat: Category::NowPlaying, sub: None },
-    SearchEntry { title: "Data saver", keywords: "bandwidth low", cat: Category::Behavior, sub: None },
-    SearchEntry { title: "Language", keywords: "language idioma langue sistema korean english spanish french portuguese 한국어 언어 español français português", cat: Category::Behavior, sub: None },
-    SearchEntry { title: "Background restriction", keywords: "background ram memory battery sleep light low power", cat: Category::Behavior, sub: None },
-    SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
-    #[cfg(target_os = "linux")]
-    SearchEntry { title: "Keep playing in tray when closed", keywords: "tray close background minimize indicator", cat: Category::Behavior, sub: None },
-    #[cfg(target_os = "linux")]
-    SearchEntry { title: "Show playback buttons in top bar", keywords: "tray panel gnome top bar pill buttons controls", cat: Category::Behavior, sub: None },
-    //some olaceholder for corner sadius
-    SearchEntry { title: "Cover rounding", keywords: "corner radius artwork", cat: Category::Appearance, sub: None },
-    SearchEntry { title: "Auto-advance Home hero", keywords: "hero carousel", cat: Category::Appearance, sub: None },
-    SearchEntry { title: "Animated ambient backdrop", keywords: "background colors", cat: Category::Appearance, sub: None },
-    SearchEntry { title: "Blur", keywords: "glass frosted", cat: Category::Appearance, sub: None },
-    SearchEntry { title: "Blur quality", keywords: "blur ultra low high gpu smooth blocky", cat: Category::Appearance, sub: None },
-    SearchEntry { title: "Animations", keywords: "motion springs", cat: Category::Appearance, sub: None },
-    SearchEntry { title: "Storage & backups", keywords: "cache export import json", cat: Category::Storage, sub: None },
-    SearchEntry { title: "Device integration", keywords: "phone pair remote sync", cat: Category::Devices, sub: None },
-    SearchEntry { title: "Local music folders", keywords: "flac mp3 m4a local", cat: Category::Local, sub: None },
-    SearchEntry { title: "Use my source order", keywords: "lyrics provider order priority custom sort override", cat: Category::Advanced, sub: None },
-    SearchEntry { title: "Bring your music", keywords: "import spotify apple music tidal csv zip backup playlist transfer", cat: Category::Import, sub: None },
-    SearchEntry { title: "Keep in sync with YouTube Music", keywords: "youtube account likes playlists sign in", cat: Category::Import, sub: None },
-];
 
 #[derive(Clone, Copy)]
 pub(crate) struct EqPreset {
@@ -290,6 +260,10 @@ pub(crate) fn animations_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["appearance", "animations"], true)
 }
 
+pub(crate) fn scroll_bars(s: &AppSettings) -> bool {
+    pref_bool(s, &["appearance", "scrollBars"], false)
+}
+
 pub(crate) fn high_bloom_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "lyricsHighBloom"], s.lyrics_glow)
 }
@@ -403,11 +377,19 @@ pub(crate) fn ensure_profile_card_meta(s: &mut AppSettings) -> bool {
     changed
 }
 
-pub(crate) fn high_quality_stream(s: &AppSettings) -> bool {
-    if pref_bool(s, &["behavior", "dataSaver"], false) {
-        return false;
+// how songs should sound while they play, and data saver always goes light
+pub(crate) fn stream_wish(s: &AppSettings) -> Wish {
+    let is_high = s.audio_quality != "low" && s.high_quality_audio && !pref_bool(s, &["behavior", "dataSaver"], false);
+    Wish { is_high, formats: Wish::order(pref_str(s, &["audio", "streamFormats"], "")), compares: pref_bool(s, &["audio", "streamCompares"], false) }
+}
+
+// and how they're saved, best there is unless someone picked smaller files
+pub(crate) fn download_wish(s: &AppSettings) -> Wish {
+    Wish {
+        is_high: pref_str(s, &["audio", "downloadQuality"], "high") != "low",
+        formats: Wish::order(pref_str(s, &["audio", "downloadFormats"], "")),
+        compares: pref_bool(s, &["audio", "downloadCompares"], true),
     }
-    s.audio_quality != "low" && s.high_quality_audio
 }
 
 pub(crate) fn autoplay_enabled(s: &AppSettings) -> bool {
@@ -427,7 +409,7 @@ pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "canvasBackground"], true)
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn close_to_tray_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["behavior", "closeToTray"], true)
 }
@@ -437,33 +419,35 @@ pub(crate) fn top_bar_controls_enabled(s: &AppSettings) -> bool {
     pref_bool(s, &["behavior", "topBarControls"], false)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn menu_bar_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "menuBar"], true)
+}
+
 pub(crate) fn auto_update_check(s: &AppSettings) -> bool {
     pref_bool(s, &["updates", "autoCheck"], true)
 }
 
-// frees gpu and memory while the window sits hidden or unfocused in the background
-pub(crate) fn background_restriction_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["behavior", "backgroundRestriction"], true)
+pub(crate) fn efficient_rendering(s: &AppSettings) -> bool {
+    !crate::system::MOBILE && pref_bool(s, &["behavior", "efficientRendering"], true)
 }
 
-pub(crate) fn search_matches(query: &str) -> Vec<&'static SearchEntry> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    SEARCH_INDEX
-        .iter()
-        .filter(|e| {
-            let translated = |s: &str| crate::i18n::tr_exact(s).is_some_and(|t| t.to_lowercase().contains(&q));
-            let ko = |s: &str| crate::i18n::ko(s).is_some_and(|k| k.contains(&q));
-            e.title.to_lowercase().contains(&q) || e.keywords.to_lowercase().contains(&q) || e.cat.label().to_lowercase().contains(&q) || translated(e.title) || translated(e.cat.label()) || ko(e.title) || ko(e.cat.label())
-        })
-        .collect()
+pub(crate) fn background_restriction_enabled(s: &AppSettings) -> bool {
+    pref_bool(s, &["behavior", "backgroundRestriction"], true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn the_gpu_is_spared_until_someone_says_otherwise() {
+        let mut s = AppSettings::default();
+        assert!(efficient_rendering(&s));
+        set_pref(&mut s, &["behavior", "efficientRendering"], json!(false));
+        assert!(!efficient_rendering(&s));
+    }
 
     #[test]
     fn system_default_preserves_explicit_languages_and_player_style() {
@@ -476,18 +460,6 @@ mod tests {
             assert_eq!(language(&s), code);
             assert!(square_player(&s));
         }
-        assert!(search_matches("cuadrado").iter().any(|e| e.title == "Player style"));
-        assert!(search_matches("idioma").iter().any(|e| e.title == "Language"));
-    }
-
-    #[test]
-    fn search_finds_settings_across_categories() {
-        assert!(search_matches("equalizer").iter().any(|e| e.cat == Category::AudioLab));
-        assert!(search_matches("phone").iter().any(|e| e.cat == Category::Devices));
-        assert!(search_matches("bloom").iter().any(|e| e.cat == Category::NowPlaying));
-        assert!(search_matches("spotify").iter().any(|e| e.cat == Category::Import));
-        assert!(search_matches("descriptions").is_empty());
-        assert!(search_matches("한글").iter().any(|e| e.cat == Category::NowPlaying));
     }
 
     #[test]

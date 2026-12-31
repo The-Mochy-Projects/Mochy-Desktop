@@ -263,7 +263,7 @@ fn render_main<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
 
     col()
         .w_full()
-        .child(page_title("Device integration"))
+        .child(super::settings_parts::head(super::settings_prefs::Category::Devices))
         .child(hero)
         .child(list_section)
         .child(add_btn)
@@ -461,7 +461,7 @@ fn render_add<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
 
     col()
         .w_full()
-        .child(back_button(ui, id("dev-back"), "Device integration"))
+        .child(back_button(ui, id("dev-back"), "Phones & devices"))
         .child(page_title("Add a device"))
         .child(code_block)
         .child(looking)
@@ -549,7 +549,7 @@ fn render_detail<'a>(shell: &mut Shell, ui: &mut Ui, dev_id: &str) -> El<'a> {
 
     col()
         .w_full()
-        .child(back_button(ui, id("dev-back"), "Device integration"))
+        .child(back_button(ui, id("dev-back"), "Phones & devices"))
         .child(
             col()
                 .w_full()

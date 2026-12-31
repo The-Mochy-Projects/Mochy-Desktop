@@ -123,7 +123,7 @@ fn hub<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     col()
         .w_full()
         .gap(12.0)
-        .child(page_title("Integrations"))
+        .child(super::settings_parts::head(super::settings_prefs::Category::Integrations).margin(0.0, 0.0, -4.0, 0.0))
         .child(hub_card(ui, "int-open-discord", "share", "Discord", discord_line, discord_live))
         .child(hub_card(ui, "int-open-lastfm", "chart", "Last.fm", signed(&lfm_user), !lfm_user.is_empty()))
         .child(hub_card(ui, "int-open-lb", "music", "ListenBrainz", signed(&lb_user), !lb_user.is_empty()))
@@ -222,7 +222,7 @@ fn discord_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
     let preview = discord_preview(shell, ui);
     col()
         .w_full()
-        .child(back_button(ui, id("int-back"), "Integrations"))
+        .child(back_button(ui, id("int-back"), "Connected apps"))
         .child(page_title("Discord"))
         .child(preview)
         .child(card_group().margin(14.0, 0.0, 0.0, 0.0).child(r_on).child(row_divider()).child(r_hide).child(row_divider()).child(r_btn))
@@ -363,7 +363,7 @@ fn lastfm_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     }
     col()
         .w_full()
-        .child(back_button(ui, id("int-back"), "Integrations"))
+        .child(back_button(ui, id("int-back"), "Connected apps"))
         .child(page_title("Last.fm"))
         .child(card_group().child(account))
         .child(section_title("Your own API key"))
@@ -408,7 +408,7 @@ fn listenbrainz_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
                 .child(action_pill(ui, id("lb-disconnect"), "Disconnect", true, false)),
         )
     };
-    col().w_full().child(back_button(ui, id("int-back"), "Integrations")).child(page_title("ListenBrainz")).child(body)
+    col().w_full().child(back_button(ui, id("int-back"), "Connected apps")).child(page_title("ListenBrainz")).child(body)
 }
 
 fn mcp_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
@@ -444,7 +444,7 @@ fn mcp_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let mut page = col()
         .w_full()
         .gap(10.0)
-        .child(back_button(ui, id("int-back"), "Integrations"))
+        .child(back_button(ui, id("int-back"), "Connected apps"))
         .child(page_title("Local MCP server"))
         .child(
             text(

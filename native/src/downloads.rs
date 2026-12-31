@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
 pub(crate) const SOURCE: &str = "download";
@@ -27,6 +27,8 @@ pub(crate) struct Download {
     pub status: Status,
     pub has_lyrics: bool,
     pub cover_file: Option<String>,
+    // when it landed here, in milliseconds, for showing the newest first
+    pub added: i64,
 }
 
 #[derive(Clone)]
@@ -50,6 +52,12 @@ pub(crate) struct Downloads {
     playlists: Mutex<Vec<DownloadPlaylist>>,
     manual_lyrics: Mutex<BTreeMap<String, Lyrics>>,
     serial: AtomicU64,
+    // goes up with every change, so a page only lists the downloads again when they're different
+    changes: AtomicU64,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
 }
 
 pub(crate) fn supported(song: &SongItem) -> bool {
@@ -71,7 +79,7 @@ impl Downloads {
     pub fn new(profile: &Path) -> Self {
         Self {
             root: profile.join("Downloads"), entries: Mutex::new(BTreeMap::new()),
-            playlists: Mutex::new(Vec::new()), manual_lyrics: Mutex::new(BTreeMap::new()), serial: AtomicU64::new(1),
+            playlists: Mutex::new(Vec::new()), manual_lyrics: Mutex::new(BTreeMap::new()), serial: AtomicU64::new(1), changes: AtomicU64::new(1),
         }
     }
 
@@ -101,10 +109,11 @@ impl Downloads {
             let Ok(song) = serde_json::from_value::<SongItem>(meta["song"].clone()) else { continue };
             let Ok(file) = fs::metadata(path.join("audio")) else { continue };
             let bytes = file.len();
+            let added = file.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |at| at.as_millis() as i64);
             if song.id == name && file.is_file() && bytes > 0 && meta["bytes"].as_u64() == Some(bytes) {
                 let has_lyrics = read_lyrics(&path).is_some();
                 let cover_file = saved_cover(path.join("cover.jpg"));
-                entries.insert(song.id.clone(), Entry { row: Download { song, status: Status::Ready { bytes }, has_lyrics, cover_file }, generation: 0, cancel: None });
+                entries.insert(song.id.clone(), Entry { row: Download { song, status: Status::Ready { bytes }, has_lyrics, cover_file, added }, generation: 0, cancel: None });
             }
         }
         *self.entries.lock().unwrap() = entries;
@@ -121,6 +130,41 @@ impl Downloads {
                 })
             }).collect();
         *self.playlists.lock().unwrap() = playlists;
+        self.changed();
+    }
+
+    // which edition of the downloads this is
+    pub fn edition(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+
+    // the downloads for changing, counted as a new edition while nobody else can read them
+    fn entries_to_change(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+        let entries = self.entries.lock().unwrap();
+        self.changed();
+        entries
+    }
+
+    // whether this song is saved here, and if so whether its lyrics are too
+    pub fn holds(&self, song: &SongItem) -> Option<bool> {
+        if !matches!(song.source.as_deref(), None | Some(SOURCE)) {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap();
+        let row = &entries.get(&song.id)?.row;
+        matches!(row.status, Status::Ready { .. }).then_some(row.has_lyrics)
+    }
+
+    // how many songs are ready and the covers of the newest two, for the library's card
+    pub fn peek(&self) -> (usize, Vec<String>) {
+        let entries = self.entries.lock().unwrap();
+        let mut ready: Vec<&Download> = entries.values().map(|e| &e.row).filter(|row| matches!(row.status, Status::Ready { .. })).collect();
+        ready.sort_by_key(|row| std::cmp::Reverse(row.added));
+        (ready.len(), ready.iter().take(2).map(|row| row.cover_file.clone().unwrap_or_else(|| row.song.thumbnail.clone())).collect())
     }
 
     pub fn rows(&self) -> Vec<Download> {
@@ -147,6 +191,7 @@ impl Downloads {
         updated.insert(lyric_key(song), lyrics);
         self.write_index(&self.manual_lyrics_path(), &serde_json::to_vec(&updated)?)?;
         *current = updated;
+        self.changed();
         Ok(())
     }
 
@@ -200,6 +245,7 @@ impl Downloads {
         })).collect::<Vec<_>>())?;
         self.write_index(&self.root.join("playlists.json"), &json)?;
         *playlists = updated;
+        self.changed();
         if removing {
             if let Some(name) = playlist_cover_name(id) {
                 let _ = fs::remove_file(self.root.join(name));
@@ -215,11 +261,12 @@ impl Downloads {
         let path = self.root.join(name);
         self.write_index(&path, bytes)?;
         row.cover_file = saved_cover(path);
+        self.changed();
         Ok(())
     }
 
     pub fn save_track_cover(&self, song: &SongItem, bytes: &[u8]) -> io::Result<()> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries_to_change();
         if let Some(entry) = entries.get_mut(&song.id).filter(|e| matches!(e.row.status, Status::Ready { .. })) {
             let path = self.root.join(&song.id).join("cover.jpg");
             self.write_index(&path, bytes)?;
@@ -266,7 +313,7 @@ impl Downloads {
         if !matches!(song.source.as_deref(), None | Some(SOURCE)) || lyrics.lines.is_empty() {
             return Ok(false);
         }
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries_to_change();
         let Some(entry) = entries.get_mut(&song.id).filter(|e| matches!(e.row.status, Status::Ready { .. }) && (!only_missing || !e.row.has_lyrics)) else { return Ok(false) };
         self.write_index(&self.root.join(&song.id).join("lyrics.json"), &serde_json::to_vec(lyrics)?)?;
         entry.row.has_lyrics = true;
@@ -277,14 +324,14 @@ impl Downloads {
         if !supported(&song) {
             return None;
         }
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries_to_change();
         if entries.get(&song.id).is_some_and(|e| !matches!(e.row.status, Status::Failed(_))) {
             return None;
         }
         let generation = self.serial.fetch_add(1, Ordering::Relaxed);
         let (cancel, receiver) = oneshot::channel();
         entries.insert(song.id.clone(), Entry {
-            row: Download { song, status: Status::Downloading { bytes: 0, total: None }, has_lyrics: false, cover_file: None },
+            row: Download { song, status: Status::Downloading { bytes: 0, total: None }, has_lyrics: false, cover_file: None, added: now_ms() },
             generation,
             cancel: Some(cancel),
         });
@@ -292,7 +339,7 @@ impl Downloads {
     }
 
     pub fn cancel_or_delete(&self, id: &str, cancel: bool) -> io::Result<()> {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries_to_change();
         let Some(entry) = entries.get(id) else { return Ok(()) };
         if cancel != matches!(entry.row.status, Status::Downloading { .. }) {
             return Ok(());
@@ -329,13 +376,13 @@ impl Downloads {
     }
 
     pub fn progress(&self, id: &str, generation: u64, bytes: u64, total: Option<u64>) {
-        if let Some(entry) = self.entries.lock().unwrap().get_mut(id).filter(|e| e.generation == generation) {
+        if let Some(entry) = self.entries_to_change().get_mut(id).filter(|e| e.generation == generation) {
             entry.row.status = Status::Downloading { bytes, total };
         }
     }
 
     pub fn fail(&self, id: &str, generation: u64, message: String) {
-        if let Some(entry) = self.entries.lock().unwrap().get_mut(id).filter(|e| e.generation == generation) {
+        if let Some(entry) = self.entries_to_change().get_mut(id).filter(|e| e.generation == generation) {
             entry.row.status = Status::Failed(message);
             entry.cancel = None;
         }
@@ -354,7 +401,7 @@ impl Downloads {
         index.sync_all()?;
         drop(index);
         let has_lyrics = read_lyrics(&pending.0).is_some();
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries_to_change();
         if let Some(entry) = entries.get_mut(&song.id).filter(|e| e.generation == generation) {
             let destination = self.root.join(&song.id);
             let stale = self.pending_path(self.serial.fetch_add(1, Ordering::Relaxed));
@@ -370,6 +417,7 @@ impl Downloads {
                 return Err(error);
             }
             entry.row.status = Status::Ready { bytes };
+            entry.row.added = now_ms();
             entry.row.has_lyrics = has_lyrics;
             entry.row.cover_file = saved_cover(destination.join("cover.jpg"));
             entry.cancel = None;

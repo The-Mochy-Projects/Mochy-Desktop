@@ -1,6 +1,6 @@
 use super::{module_motion, settings_prefs, Shell, Tab};
 use crate::gfx::{Backdrop, Color, Fill, Gpu, Rect, Renderer, RuntimeShader, Scene, ShaderEffect};
-use crate::ui::{div, paint, El, Ui};
+use crate::ui::{paint, El, Ui};
 use mochy_core::modules::Module;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -554,22 +554,25 @@ fn visit_art_effects(theme: &Theme, blocks: &[Value], time: f32, playing: bool, 
     }
 }
 
-pub(super) fn title_effect<'a>(shell: &Shell, ui: &Ui) -> El<'a> {
+pub(super) fn title_effect<'a>(shell: &Shell, ui: &Ui) -> Option<El<'a>> {
     let player = &shell.theme.manifest()["player"];
-    let Some(blocks) = player["blocks"].as_array() else { return div().h(0.0) };
+    let blocks = player["blocks"].as_array()?;
     if shell.theme.shaders.is_empty() {
-        return div().h(0.0);
+        return None;
     }
     let time = if settings_prefs::animations_enabled(&shell.settings) { ui.time() } else { 0.0 };
     let mut effects = Vec::new();
     visit_art_effects(&shell.theme, blocks, time, shell.playing(), shell.player.theme_audio(), true, &mut |effect| effects.push(effect));
-    paint(move |p, rect| {
+    if effects.is_empty() {
+        return None;
+    }
+    Some(paint(move |p, rect| {
         let h = 104.0_f32.min(rect.w);
         let glow = Rect::new(rect.x, rect.y + (rect.h - h) * 0.5, rect.w.min(320.0), h);
         for effect in effects {
             p.scene.shader_scaled(glow, size(effect, p.scene, glow), 0.5);
         }
-    }).absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    }).absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
 }
 
 fn layer(theme: &Theme, images: &mut crate::images::Images, backend: &crate::backend::Backend, scene: &mut Scene, rect: Rect, item: &Value, cover: &str, time: Option<f32>) {

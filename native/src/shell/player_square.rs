@@ -41,6 +41,10 @@ impl Card {
         Self { x: (room - side) * 0.5, y, side, lift_room: overflow.clamp(0.0, (y - MARGIN).max(0.0)) }
     }
 
+    pub fn rect(&self) -> Rect {
+        Rect::new(self.x, self.y, self.side, self.side)
+    }
+
     // the pointer over the bottom of the card or the song under it, where the transport wakes up
     pub fn near_info(&self, x: f32, y: f32) -> bool {
         x > self.x - 40.0 && x < self.x + self.side + 40.0 && y > self.y + self.side * 0.7
@@ -48,36 +52,39 @@ impl Card {
 }
 
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage, card: &Card) {
-    let Stage { w, h, url, song, anim, controls_vis, .. } = *stage;
+    let Stage { w, h, url, song, anim, controls_vis, flight, .. } = *stage;
     let (s, side) = (scene.scale(), card.side);
-    scene.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(SHADE));
+    scene.fill(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(SHADE * flight.t.min(1.0)));
 
     // the card rises with the transport the same way the edge to edge look's title settles
     let lift = card.lift_room * controls_vis;
     let rect = shell.theme.placement(0).apply(Rect::new(card.x, card.y - lift, side, side), w, h);
+    let (rect, round, melt) = flight.cover(rect, RADIUS);
     let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, side, side, s));
     let live = shell.yt_video_image.or(shell.canvas_image);
     let live_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
     let pose = shell.theme.entrance(false, anim);
     scene.push_transform(pose.scale, (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5), (pose.x, pose.y));
     scene.push_opacity(pose.opacity);
-    scene.soft(rect.translate(0.0, 18.0), RADIUS, 44.0, Color::BLACK.with_alpha(0.42));
+    flight.cover_shadow(scene, rect, round);
+    scene.soft(rect.translate(0.0, 18.0), round, 44.0, Color::BLACK.with_alpha(0.42 * melt));
     if still.gap() > 0.001 && live_fade < 0.999 {
-        scene.fill(rect, RADIUS, *SURFACE);
+        scene.fill(rect, round, *SURFACE);
     }
     if live_fade < 0.999 {
-        still.draw(scene, rect, RADIUS, 1.0);
+        still.draw(scene, rect, round, 1.0);
     }
     if let Some(cv) = live.filter(|_| live_fade > 0.001) {
-        scene.image(cv, rect, RADIUS, live_fade);
+        scene.image(cv, rect, round, live_fade);
     }
-    scene.stroke(rect, RADIUS, 0.75, Color::WHITE.with_alpha(0.08));
     scene.pop_opacity();
     scene.pop_transform();
 
     let top = card.y - lift + side + INFO_GAP;
     let info = info(shell, ui, side, controls_vis);
+    flight.rise(scene, 0.45, 0.95, 40.0);
     ui.render(scene, text_system, info, shell.theme.placement(1).apply(Rect::new(card.x, top, side, (h - top).max(0.0)), w, h));
+    flight.settle(scene);
 }
 
 // the times over the seek bar, the title and who sang it centred under that, and the transport when it's awake
@@ -111,7 +118,7 @@ fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32) -> El<
                 .radius(12.0)
                 .bg(Color::WHITE.with_alpha(0.09 * lit))
                 .scale(press)
-                .child(super::module_theme::title_effect(shell, ui))
+                .child_opt(super::module_theme::title_effect(shell, ui))
                 .child(text(title, bold(15.5, *TEXT).tracking(-0.02).lines(1).align(Align::Center)).w_full())
                 .child(text(from, font(14.0, Color::WHITE.with_alpha(0.68)).lines(1).align(Align::Center)).w_full()),
         )

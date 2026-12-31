@@ -1,10 +1,14 @@
 // the full player, the cover (or a live animated one) either melting edge to edge into the warped wash or sitting as a square card, roomy lyrics with romanisation, shuffle and repeat, and controls that hide themselves
 
 use super::cover_fade;
+use super::frame::Places;
+use super::player_flight::Flight;
 use super::player_square::{self, Card};
 use super::settings_prefs::{animations_enabled, element_blur_enabled, high_bloom_enabled, romanize_enabled, square_player};
-use super::{lyrics, queue, volume, Shell};
-use crate::gfx::{Backdrop, Color, Edge, Fill, ImageId, Layer, Mask, Rect, Scene, TextSystem};
+use super::soft_cover::SoftCover;
+use super::{lyrics, pill, queue, volume, Shell};
+use crate::gfx::{Color, Fill, Layer, Rect, Scene, TextSystem};
+use crate::pages::artwork::{CoverColumn, PLAYER_EDGE};
 use crate::theme::{bold, font, TEXT};
 use crate::transport::{play_glyph, skip_glyph};
 use crate::ui::{col, div, icon, id, row, sub, text, Curve, El, Id, Ui};
@@ -127,23 +131,23 @@ fn tone_edge(rgb: [f32; 3], max_lightness: f32, sat_scale: f32) -> Color {
 pub(super) const OPEN_SECS: f32 = 0.62;
 pub(super) const CLOSE_SECS: f32 = 0.48;
 
-// the cover takes this much of the width, its last stretch fading and blurring into the wash
+// the cover takes this much of the width, and only its outer edge melts away
 const COVER_FRAC: f32 = 0.475;
-const DISSOLVE: f32 = 280.0;
 
 // the phone's backdrop, the soft cover warped over the screen at 1.6x so its edges never show, under a 22% shade
 pub(super) const WARP_ZOOM: f32 = 1.6;
 pub(super) const WARP_SHADE: f32 = 0.22;
 
-// an animated cover's blurred copy, flipped across the cover's right edge and gone by 85% of the way across (HorizontalCoverReflection)
-const MIRROR_STRENGTH: f32 = 0.9;
-const MIRROR_FADE_END: f32 = 0.85;
-
 // the lyrics column starts here, with generous right padding inside so 1.06x active scale and blur never clip a glyph
 pub(super) const LYRICS_FROM: f32 = 0.545;
 
-// the phone's landscape shades (FlagshipLandscape.kt), 22% more black from the dissolve on and up to 26% more again when the cover is white
-const PANEL_SHADE: f32 = 0.22;
+// the lyrics side is held 36% darker, more than the phone's 22 since the flipped cover runs behind it, and up to 26% more again when the cover is white
+const PANEL_SHADE: f32 = 0.36;
+// how close to the top the cover has to be, as a share of its size, before its blurred copy spills out of it
+const SPILL_FROM: f32 = 0.07;
+// it eases in from this much of the cover's width to this much of the window's, long enough that no one can see where it starts or stops
+const PANEL_FROM: f32 = 0.70;
+const PANEL_HELD: f32 = 0.66;
 const GLARE_SHADE: f32 = 0.26;
 const TITLE_GLARE: f32 = 0.30;
 
@@ -177,15 +181,35 @@ pub(super) struct Stage<'a> {
     pub url: &'a str,
     pub song: Id,
     pub anim: bool,
-    pub yt_active: bool,
     pub yt_fade: f32,
-    pub edge_left: Color,
-    pub edge_bottom: Color,
+    pub wash: Wash,
     pub controls_vis: f32,
+    pub flight: &'a Flight,
 }
 
-// grows from the pill's own rectangle to the whole window, the panel rounds out mid flight and lands square with the content scaling along
-pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32, from: Rect, time: f32) {
+// the pill's box growing into the window with the player inside it, and the pill's own words riding along until they're gone
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, places: &Places, open: f32, time: f32) {
+    let (w, h) = (scene.width(), scene.height());
+    let flight = Flight::new(shell, open, places.bar, (w, h));
+    if flight.landed() {
+        content(shell, ui, scene, text_system, w, h, &flight, time);
+        return;
+    }
+    let (sheet, round) = flight.sheet();
+    flight.paint_sheet(scene);
+    scene.push_clip(sheet, round);
+    let rest = if square_player(&shell.settings) { Card::new(w, h).rect() } else { CoverColumn::new(Rect::new(0.0, 0.0, w * COVER_FRAC, h), PLAYER_EDGE).square };
+    if flight.carry_pill(scene, rest) {
+        pill::draw(shell, ui, scene, text_system, places, false);
+        flight.settle(scene);
+    }
+    content(shell, ui, scene, text_system, w, h, &flight, time);
+    scene.pop_clip();
+}
+
+// the phone's own way in, its page scaling up out of the mini player
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_phone(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32, from: Rect, time: f32) {
     let full = Rect::new(0.0, 0.0, w, h);
     let moving = open < 0.999;
     if moving {
@@ -199,11 +223,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.push_transform(scale, (0.0, 0.0), offset);
         scene.push_opacity((open * 3.0).min(1.0));
     }
-    if shell.phone {
-        super::phone_player::content(shell, ui, scene, text_system, w, h, time);
-    } else {
-        content(shell, ui, scene, text_system, w, h, time);
-    }
+    super::phone_player::content(shell, ui, scene, text_system, w, h, time);
     if moving {
         scene.pop_opacity();
         scene.pop_transform();
@@ -211,7 +231,8 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     }
 }
 
-fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, time: f32) {
+#[allow(clippy::too_many_arguments)]
+fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, flight: &Flight, time: f32) {
     let s = scene.scale();
     let full = Rect::new(0.0, 0.0, w, h);
     let url = shell.current.as_ref().map(|song| shell.backend.downloads.song_cover(song)).unwrap_or_default();
@@ -256,16 +277,20 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     );
 
     let song = id(shell.current.as_ref().map(|s| s.id.as_str()).unwrap_or(""));
-    let yt_active = shell.yt_video_image.is_some();
+    let yt_active = shell.yt_video_image.is_some() && shell.live_background().is_none();
     let yt_fade = ui.flag(sub(id("fp-yt-bg-fade"), song), yt_active, if anim { 0.55 } else { 0.0 });
     let (edge_left, edge_right, edge_bottom) = shell.yt_ambient.colors(time);
 
-    // album and animated cover wash runs when youtube video isn't fully covering the backdrop
-    if yt_fade < 0.999 {
-        wash(shell, ui, scene, w, h, time, &url, anim);
+    // the background comes up inside the growing sheet, already where it will rest
+    flight.rise(scene, 0.06, 0.45, 0.0);
+    // the video's edge colours stand in when live backgrounds are switched off
+    let wash = if yt_fade < 0.999 {
+        let wash = wash(shell, ui, scene, w, h, time, &url, anim);
         scene.fill(full, 0.0, Color::BLACK.with_alpha(WARP_SHADE));
-    }
-    // youtube video uses calm edge colors sampled from the live video instead of a moving cover warp
+        wash
+    } else {
+        Wash::default()
+    };
     if yt_fade > 0.001 {
         scene.fill(
             full,
@@ -290,7 +315,8 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     }
 
     super::module_theme::player(shell, scene, full, &url, time);
-    let stage = Stage { w, h, url: &url, song, anim, yt_active, yt_fade, edge_left, edge_bottom, controls_vis };
+    flight.settle(scene);
+    let stage = Stage { w, h, url: &url, song, anim, yt_fade, wash, controls_vis, flight };
     if square {
         player_square::draw(shell, ui, scene, text_system, &stage, &card);
     } else {
@@ -298,6 +324,7 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     }
     super::module_theme::decorations(shell, scene, full, anim);
 
+    flight.rise(scene, 0.4, 0.92, 46.0);
     // the right side, big airy lyrics with romanisation, or the queue when it's toggled
     let swap = ui.flag(id("fp-queue-open"), shell.queue_open, if anim { 0.3 } else { 0.0 });
     let lyric_x = w * LYRICS_FROM;
@@ -370,129 +397,150 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     let speaker = shell.steered().is_none_or(|r| r.volume.is_some()).then(|| volume::control(shell, ui, anim));
     let corner = corner_buttons(shell, ui, speaker).opacity(corner_alpha);
     ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 24.0 - CORNER_HEIGHT, 196.0, CORNER_HEIGHT));
+    video_note(shell, ui, scene, text_system, w);
+    flight.settle(scene);
+}
+
+// how long the note about a missing music video stays, and how long it takes to come and go
+const NOTE_HOLD: f32 = 5.0;
+const NOTE_FADE: f32 = 0.6;
+
+// a small note at the top when the cover stays up because there's no music video, or none that sounds like
+// the song, so a still cover doesn't look like something broke. it shows for a few seconds and goes
+fn video_note(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32) {
+    let Some((note, age)) = shell.video_note() else { return };
+    let alpha = (age / NOTE_FADE).min(1.0).min(((NOTE_HOLD + NOTE_FADE) - age) / NOTE_FADE).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    // keep drawing frames while it fades
+    ui.keep_moving();
+    let words = match note {
+        super::VideoNote::NoVideo => "No music video for this song",
+        super::VideoNote::CouldntLoad => "Couldn't load the music video right now",
+        super::VideoNote::DoesntMatch => "No music video that matches this song",
+        super::VideoNote::Hidden => "This video won't show for this song again",
+    };
+    let pill = row()
+        .px(14.0)
+        .py(7.0)
+        .gap(7.0)
+        .align_center()
+        .radius(16.0)
+        .bg(Color::BLACK.with_alpha(0.42))
+        .stroke(0.75, Color::WHITE.with_alpha(0.12))
+        .opacity(alpha)
+        .child(icon("info", 12.0, Color::WHITE.with_alpha(0.8)))
+        .child(text(words, font(12.5, Color::WHITE.with_alpha(0.85))));
+    let width = 320.0;
+    ui.render(scene, text_system, row().w_full().center().child(pill), Rect::new((w - width) * 0.5, 30.0, width, 32.0));
 }
 
 // the edge to edge look, the cover filling its side and melting into the wash with a reflection under it and the song over its foot
 fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage) {
-    let Stage { w, h, url, song, anim, yt_active, yt_fade, edge_left, edge_bottom, controls_vis } = *stage;
+    let Stage { w, h, url, song, anim, yt_fade, wash, controls_vis, flight } = *stage;
     let (s, cw) = (scene.scale(), w * COVER_FRAC);
-    // the artwork column, a sharp square cover (or live video) dissolving smoothly into the backdrop
+    let column = CoverColumn::new(Rect::new(0.0, 0.0, cw, h), PLAYER_EDGE);
+    let side = column.square.w;
+    let (square, round, melt) = flight.cover(column.square, 0.0);
+    let rest = column;
+    let column = rest.on_the_way(square, melt);
+    let flying = !flight.landed();
     let glare = shell.images.glare(url);
-    let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, cw, cw, s));
-    let live_canvas = shell.yt_video_image.or(shell.canvas_image);
-    let canvas_fade = ui.flag(sub(id("fp-canvas-fade"), song), live_canvas.is_some(), if anim { 0.45 } else { 0.0 });
-    let sq = cw.min(h * 0.74);
+    let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, side, side, s));
+    let live = shell.yt_video_image.or(shell.canvas_image);
+    let canvas_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
     let art = shell.theme.placement(0);
-    scene.push_transform(art.scale, (cw * 0.5, sq * 0.5), (art.dx * w, art.dy * h));
-    if yt_fade < 0.999 {
-        if let Some(soft) = shell.canvas_bg {
-            draw_mirror(scene, soft, cw, sq, w, h, MIRROR_STRENGTH * canvas_fade * (1.0 - yt_fade));
+    scene.push_transform(art.scale, (side * 0.5, side * 0.5), (art.dx * w, art.dy * h));
+    if live.is_some() || !still.is_empty() {
+        let stills = [wash.still.under, wash.still.over].map(|s| s.map(|(image, alpha)| (SoftCover::square(image), alpha)));
+        // it only spills past the cover as that docks at the top, or its own top edge would cross the player as a line
+        let spill = melt * (1.0 - (square.y - rest.square.y) / (side * SPILL_FROM)).clamp(0.0, 1.0).powi(2);
+        for (soft, alpha) in stills.into_iter().chain([wash.moving]).flatten().filter(|_| spill > 0.0) {
+            column.soft(scene, soft.image, soft.cut(), alpha * spill, false);
+            soft.past_edge(scene, &column, w, alpha * spill);
         }
-    }
-
-    if live_canvas.is_some() || !still.is_empty() {
-        let col_rect = Rect::new(0.0, 0.0, cw, h);
-        let overlap = (sq * 0.14).clamp(48.0, 88.0);
-        let top_rect = Rect::new(0.0, 0.0, cw, sq);
-        let bot_y = (sq - overlap).max(0.0);
-        let bot_rect = Rect::new(0.0, bot_y, cw, h - bot_y);
-
-        scene.push_layer(Layer::new(col_rect).mask(Mask::linear((cw - DISSOLVE, 0.0), (cw, 0.0), 1.0, 0.0).eased()));
-
-        // below youtube video, melt into its calm bottom edge color instead of a moving blurred reflection
-        if yt_active {
-            scene.fill(
-                bot_rect,
-                0.0,
-                Fill::Linear {
-                    from: (0.0, bot_rect.y),
-                    to: (0.0, h),
-                    start: edge_bottom,
-                    end: edge_left.lerp(edge_bottom, 0.55),
-                },
-            );
-        } else {
-            scene.push_layer(Layer::new(bot_rect).blur(32.0));
-            let flipped = [0.0, 1.0, 1.0, 0.22];
-            match live_canvas {
-                Some(cv) => scene.image_uv(cv, bot_rect, flipped, 0.0, 1.0),
-                None => still.draw_uv(scene, bot_rect, flipped, 0.0, 1.0),
-            }
-            scene.pop_layer();
+        // the edges only start to melt near the end, so in the air it's a plain rounded cover with a shadow
+        if flying {
+            flight.cover_shadow(scene, square, round);
+            scene.push_clip(square, round);
         }
-
-        // the sharp square cover or video on top, its bottom edge eased gently into what's below
-        scene.push_layer(Layer::new(top_rect).mask(Mask::linear((0.0, sq - overlap), (0.0, sq), 1.0, 0.0).eased()));
-        if canvas_fade < 0.999 {
-            still.draw(scene, top_rect, 0.0, 1.0);
-        }
-        if let Some(cv) = live_canvas {
-            if canvas_fade > 0.001 {
-                scene.image(cv, top_rect, 0.0, canvas_fade);
+        if live.is_none() || canvas_fade < 0.999 {
+            for (image, alpha) in [still.under, still.over].into_iter().flatten() {
+                column.sharp(scene, image, alpha);
             }
         }
-        scene.pop_layer();
-
-        // progressive blur across the lower transition so artwork dissolves silkily behind the controls
-        let seam_h = (sq * 0.30).clamp(96.0, 175.0);
-        if !yt_active {
-            let prog_y = (sq - seam_h).max(0.0);
-            let prog_rect = Rect::new(0.0, prog_y, cw, h - prog_y);
-            scene.backdrop(Backdrop::progressive(prog_rect, 38.0, Edge::Bottom).ramp(0.62));
+        if let Some(image) = live.filter(|_| canvas_fade > 0.001) {
+            column.sharp(scene, image, canvas_fade);
         }
-
-        // subtle readability shade over the lower controls region
-        let foot = Rect::new(0.0, (sq - seam_h * 0.5).max(0.0), cw, h - (sq - seam_h * 0.5).max(0.0));
-        scene.fill(
-            foot,
-            0.0,
-            Fill::Linear { from: (0.0, foot.y), to: (0.0, h), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(if yt_active { 0.44 } else { 0.56 }) },
-        );
-        if !yt_active && glare > 0.004 {
-            let dark = Color::BLACK.with_alpha(TITLE_GLARE * glare);
-            scene.fill(foot, 0.0, Fill::Linear { from: (0.0, foot.y), to: (0.0, h * 0.72), start: Color::TRANSPARENT, end: dark });
+        if flying {
+            scene.pop_clip();
         }
-        scene.pop_layer();
-
-        // soft right edge progressive blur melting the cover into the lyrics backdrop
-        if !yt_active {
-            let band = Backdrop::progressive(Rect::new(cw - DISSOLVE - 50.0, 0.0, DISSOLVE + 110.0, h), 54.0, Edge::Right);
-            scene.backdrop(band.mask(Mask::linear((cw, 0.0), (cw + 60.0, 0.0), 1.0, 0.0)));
-        }
+        rest.shade(scene, melt * if live.is_some() { 0.76 } else { 0.66 + TITLE_GLARE * glare });
     }
-
     scene.pop_transform();
-    // the panel shade and the glare guard as one gradient, clear where the dissolve starts and held from the cover's edge to the window's
+    // the panel shade and the glare guard as one long easing, a very tall ellipse being the straight fade with soft ends
     let cover_panel = 1.0 - (1.0 - PANEL_SHADE) * (1.0 - GLARE_SHADE * glare);
     let panel = cover_panel * (1.0 - yt_fade) + 0.12 * yt_fade;
-    let from = cw - DISSOLVE;
-    scene.fill(Rect::new(from, 0.0, w - from, h), 0.0, Fill::Linear { from: (from, 0.0), to: (cw, 0.0), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(panel) });
+    let (from, held) = (side * PANEL_FROM, (w * PANEL_HELD).round());
+    let dark = Color::BLACK.with_alpha(panel * melt);
+    scene.fill(Rect::new(from, 0.0, held - from, h), 0.0, Fill::Radial { center: (held, h * 0.5), radius: (held - from, h * 1000.0), inner: dark, outer: Color::TRANSPARENT, eased: true });
+    scene.fill(Rect::new(held, 0.0, w - held, h), 0.0, dark);
 
     let info = info_block(shell, ui, cw, h, controls_vis);
+    flight.rise(scene, 0.45, 0.95, 40.0);
     ui.render(scene, text_system, info, shell.theme.placement(1).apply(Rect::new(0.0, 0.0, cw, h), w, h));
+    flight.settle(scene);
+}
+
+// the soft pictures the background was drawn with, so the cover can melt into the same ones
+#[derive(Clone, Copy, Default)]
+pub(super) struct Wash {
+    still: cover_fade::Faded,
+    // a live cover or video, and how far it has faded in over the still one
+    moving: Option<(SoftCover, f32)>,
+}
+
+// everything behind the player, a live cover or video fading in over the still wash, which stops drawing once it's covered
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h: f32, time: f32, url: &str, anim: bool) -> Wash {
+    let song = id(shell.current.as_ref().map_or("", |s| s.id.as_str()));
+    let moving = shell.live_background();
+    let shown = ui.flag(sub(id("fp-moving"), song), moving.is_some(), if anim { 0.55 } else { 0.0 });
+    let still = if moving.is_none() || shown < 0.999 { still_wash(shell, ui, scene, w, h, time, url, anim) } else { cover_fade::Faded::default() };
+    if let Some(moving) = moving {
+        moving.behind(scene, w, h, shown);
+    }
+    Wash { still, moving: moving.map(|m| (m, shown)) }
 }
 
 // the soft cover warped over the whole window, the last song's wash staying underneath while the new one fades in over it
 #[allow(clippy::too_many_arguments)]
-pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h: f32, time: f32, url: &str, anim: bool) {
+fn still_wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h: f32, time: f32, url: &str, anim: bool) -> cover_fade::Faded {
     let full = Rect::new(0.0, 0.0, w, h);
     let s = scene.scale();
     let soft = cover_fade::cover(ui, id("fp-wash"), url, anim, |u| shell.images.soft(&shell.backend, u));
     let Some(warp_shader) = shell.warp.as_ref() else {
         scene.fill(full, 0.0, Color::hex(0x141414));
-        return;
+        return soft;
     };
     if soft.gap() > 0.001 {
         scene.fill(full, 0.0, Color::hex(0x141414));
     }
     let warp_t = if shell.settings.animated_backgrounds { time } else { 0.0 };
-    // two quarter size passes only while a skip fades, one the rest of the time
+    // the source is just 48px, so the warp stays small on retina and 4k screens too
+    let resolution = if super::settings_prefs::efficient_rendering(&shell.settings) {
+        (384.0 / (w.max(h) * s)).min(0.25)
+    } else {
+        0.25
+    };
     for (soft, alpha) in [soft.under, soft.over].into_iter().flatten() {
         let warp = warp_shader.effect().float2("resolution", w * s, h * s).float("time", warp_t).float("zoom", WARP_ZOOM).image_stretched("image", soft);
         scene.push_opacity(alpha);
-        scene.shader_scaled(full, warp, 0.25);
+        scene.shader_scaled(full, warp, resolution);
         scene.pop_opacity();
     }
+    soft
 }
 
 // round button that stays readable over both bright covers and dark washes
@@ -511,19 +559,6 @@ fn top_disc<'a>(ui: &mut Ui, me: Id, glyph: &'static str, active: bool) -> El<'a
         .stroke(0.75, Color::WHITE.with_alpha(if active { 0.0 } else { 0.12 + 0.1 * lit }))
         .scale(press)
         .child(icon(glyph, 15.0, fg))
-}
-
-// the moving cover's soft copy flipped across the cover's right edge, laid out like the column (square over a flipped stretch), one ramped quad each and no layer
-fn draw_mirror(scene: &mut Scene, soft: ImageId, cw: f32, sq: f32, w: f32, h: f32, alpha: f32) {
-    if alpha <= 0.002 {
-        return;
-    }
-    // the fold sits where the cover starts to dissolve, so the cover fades out over its own reflection
-    let x0 = cw - DISSOLVE;
-    let reach = cw.min((w - x0) * MIRROR_FADE_END);
-    let fade = Some(((x0 + reach, 0.0), (x0, 0.0)));
-    scene.image_uv_ramped(soft, Rect::new(x0, 0.0, cw, sq), [1.0, 0.0, 0.0, 1.0], alpha, [fade, None]);
-    scene.image_uv_ramped(soft, Rect::new(x0, sq, cw, h - sq), [1.0, 1.0, 0.0, 0.22], alpha, [fade, None]);
 }
 
 // song title, progress bar with times, and auto-hiding modern transport ([Shuffle] [Prev] [Play] [Next] [Repeat])
@@ -574,7 +609,7 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                         .radius(12.0)
                         .bg(Color::WHITE.with_alpha(0.09 * info_lit))
                         .scale(info_press)
-                        .child(super::module_theme::title_effect(shell, ui))
+                        .child_opt(super::module_theme::title_effect(shell, ui))
                         .child(text(title, bold(title_size, *TEXT).tracking(-0.045).lines(1)).min_w(0.0))
                         .child(text(from, font(14.0, Color::WHITE.with_alpha(0.65)).lines(1)).min_w(0.0).margin(0.0, 0.0, title_size * 0.14, 0.0)),
                 )

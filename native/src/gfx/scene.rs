@@ -383,6 +383,9 @@ pub struct Scene {
     transforms: Vec<Xf>,
     opacities: Vec<f32>,
     open_layers: usize,
+    fades: Vec<(ImageId, f32)>,
+    // the box of the window that something solid is about to cover, in physical pixels
+    covered: Option<[f32; 4]>,
 }
 
 impl Default for Scene {
@@ -407,6 +410,8 @@ impl Scene {
             transforms: Vec::new(),
             opacities: Vec::new(),
             open_layers: 0,
+            fades: Vec::new(),
+            covered: None,
         }
     }
 
@@ -424,6 +429,7 @@ impl Scene {
         self.transforms.clear();
         self.opacities.clear();
         self.open_layers = 0;
+        self.covered = None;
     }
 
     // releases recorded draw buffers while hidden so peak frame capacity returns to the os
@@ -499,7 +505,23 @@ impl Scene {
         self.picture(image, rect, [0.0, 0.0, 1.0, 1.0], 0.0, opacity, rotation);
     }
 
+    // a rounded picture leaning over by a few degrees, like covers fanned out on a table
+    pub fn image_tilted(&mut self, image: ImageId, rect: Rect, radius: f32, rotation: f32, opacity: f32) {
+        self.picture(image, rect, [0.0, 0.0, 1.0, 1.0], radius, opacity, rotation);
+    }
+
+    // covers that only just arrived, and how strong each is drawn for now
+    pub fn set_fades(&mut self, fades: Vec<(ImageId, f32)>) {
+        self.fades = fades;
+    }
+
+    // 1 for everything that has been here a while
+    pub fn arrived(&self, image: ImageId) -> f32 {
+        self.fades.iter().find(|(id, _)| *id == image).map_or(1.0, |(_, along)| *along)
+    }
+
     fn picture(&mut self, image: ImageId, rect: Rect, uv: [f32; 4], radius: f32, opacity: f32, rotation: f32) {
+        let opacity = opacity * self.arrived(image);
         let s = self.scale;
         let clip = self.clip();
         let quad = Quad {
@@ -523,6 +545,16 @@ impl Scene {
 
     // the same over a sub-region of the image, flipped when u0 > u1 or v0 > v1, like the player's mirrored cover
     pub fn image_uv_ramped(&mut self, image: ImageId, rect: Rect, uv: [f32; 4], opacity: f32, ramps: [Option<((f32, f32), (f32, f32))>; 2]) {
+        self.ramped(image, rect, uv, opacity, ramps, false);
+    }
+
+    // the same picture, whole wherever either ramp is, so a corner two edges share is drawn once
+    pub fn image_uv_joined(&mut self, image: ImageId, rect: Rect, uv: [f32; 4], opacity: f32, ramps: [((f32, f32), (f32, f32)); 2]) {
+        self.ramped(image, rect, uv, opacity, ramps.map(Some), true);
+    }
+
+    fn ramped(&mut self, image: ImageId, rect: Rect, uv: [f32; 4], opacity: f32, ramps: [Option<((f32, f32), (f32, f32))>; 2], joined: bool) {
+        let opacity = opacity * self.arrived(image);
         let s = self.scale;
         let clip = self.clip();
         let points = |r: Option<((f32, f32), (f32, f32))>| r.map_or([0.0; 4], |(a, b)| [a.0 * s, a.1 * s, b.0 * s, b.1 * s]);
@@ -534,7 +566,7 @@ impl Scene {
             grad: points(ramps[0]),
             uv,
             clip: clip.rect,
-            params: [KIND_IMAGE_RAMP, 0.0, clip.radius, 0.0],
+            params: [KIND_IMAGE_RAMP, f32::from(u8::from(joined)), clip.radius, 0.0],
             round: clip.round,
         };
         self.push_quad(quad, QuadTex::Image(image));
@@ -630,6 +662,12 @@ impl Scene {
 
     pub fn pop_transform(&mut self) {
         self.transforms.pop();
+    }
+
+    // leaves out what's drawn next inside a box of the window until it's called with none, for when something solid goes over it right after
+    pub fn cover_next(&mut self, rect: Option<Rect>) {
+        let s = self.scale;
+        self.covered = rect.map(|r| [(r.x * s).ceil(), (r.y * s).ceil(), (r.right() * s).floor(), (r.bottom() * s).floor()]);
     }
 
     // fades everything drawn next, each shape on its own so overlapping shapes show through each other like css opacity on a plain box
@@ -803,6 +841,15 @@ impl Scene {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
+        // a layer may still move or blur what's in it, so only what lands on the window directly is cut, and a tilted picture reaches past its box
+        let tilted = quad.params[0] == KIND_IMAGE && quad.grad[0] != 0.0;
+        match self.covered.filter(|_| self.open_layers == 0 && !tilted) {
+            Some(covered) => around([x0, y0, x1, y1], covered, quad.clip).into_iter().flatten().for_each(|clip| self.batch(Quad { clip, ..quad }, tex)),
+            None => self.batch(quad, tex),
+        }
+    }
+
+    fn batch(&mut self, quad: Quad, tex: QuadTex) {
         let index = self.quads.len() as u32;
         self.quads.push(quad);
         if let Some(Cmd::Quads { end, tex: batch, .. }) = self.cmds.last_mut() {
@@ -817,5 +864,60 @@ impl Scene {
             }
         }
         self.cmds.push(Cmd::Quads { start: index, end: index + 1, tex });
+    }
+}
+
+// cutting a smaller overlap than this out of a quad costs more than drawing it
+const WORTH_CUTTING: f32 = 40_000.0;
+
+// the parts of a quad's box that show around a covered one, its clip as it was when there's nothing worth cutting and nothing at all when it's fully hidden
+fn around([x0, y0, x1, y1]: [f32; 4], covered: [f32; 4], clip: [f32; 4]) -> [Option<[f32; 4]>; 4] {
+    let [left, top, right, bottom] = [x0.max(covered[0]), y0.max(covered[1]), x1.min(covered[2]), y1.min(covered[3])];
+    let (w, h) = (right - left, bottom - top);
+    if w <= 0.0 || h <= 0.0 {
+        return [Some(clip), None, None, None];
+    }
+    if [left, top, right, bottom] == [x0, y0, x1, y1] {
+        return [None; 4];
+    }
+    if w * h < WORTH_CUTTING {
+        return [Some(clip), None, None, None];
+    }
+    let strips = [[x0, y0, x1, top], [x0, top, left, bottom], [right, top, x1, bottom], [x0, bottom, x1, y1]];
+    strips.map(|s| (s[2] > s[0] && s[3] > s[1]).then_some(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn covered_scene() -> Scene {
+        let mut scene = Scene::new();
+        scene.begin(1000.0, 800.0, 2.0);
+        scene.cover_next(Some(Rect::new(100.0, 0.0, 700.0, 500.0)));
+        scene
+    }
+
+    #[test]
+    fn a_page_is_only_drawn_around_what_covers_it() {
+        let mut scene = covered_scene();
+        scene.push_clip(Rect::new(0.0, 0.0, 1000.0, 800.0), 0.0);
+        scene.fill(Rect::new(0.0, 0.0, 1000.0, 800.0), 0.0, Color::WHITE);
+        let clips: Vec<[f32; 4]> = scene.quads.iter().map(|q| q.clip).collect();
+        assert_eq!(clips, [[0.0, 0.0, 200.0, 1000.0], [1600.0, 0.0, 2000.0, 1000.0], [0.0, 1000.0, 2000.0, 1600.0]]);
+        assert!(scene.quads.iter().all(|q| q.rect == [0.0, 0.0, 2000.0, 1600.0]));
+        assert_eq!(scene.cmds.len(), 1);
+    }
+
+    #[test]
+    fn hidden_pieces_go_and_small_overlaps_stay_whole() {
+        let mut scene = covered_scene();
+        scene.fill(Rect::new(300.0, 200.0, 50.0, 50.0), 8.0, Color::WHITE);
+        assert!(scene.quads.is_empty());
+        scene.fill(Rect::new(790.0, 200.0, 50.0, 50.0), 8.0, Color::WHITE);
+        assert_eq!(scene.quads.len(), 1);
+        scene.cover_next(None);
+        scene.fill(Rect::new(300.0, 200.0, 50.0, 50.0), 8.0, Color::WHITE);
+        assert_eq!(scene.quads.len(), 2);
     }
 }

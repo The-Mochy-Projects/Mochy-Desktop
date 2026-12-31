@@ -64,6 +64,13 @@ impl ModulesUi {
         self.checks.remove(module);
     }
 
+    // the list is read the first time a page wants it
+    pub(super) fn ask_once(&mut self, backend: &crate::backend::Backend) {
+        if !std::mem::replace(&mut self.asked, true) {
+            backend.modules();
+        }
+    }
+
     pub(crate) fn go(&mut self, page: Page) {
         self.page = page;
         self.opened_at = None;
@@ -102,10 +109,7 @@ impl ModulesUi {
 }
 
 pub(super) fn render<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
-    if !shell.modules.asked {
-        shell.modules.asked = true;
-        shell.backend.modules();
-    }
+    shell.modules.ask_once(&shell.backend);
     if let Some(page) = theme_page(shell, ui) {
         return page;
     }

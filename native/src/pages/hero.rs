@@ -302,7 +302,7 @@ impl Hero {
     }
 
     // advances animations, handles dot clicks, cta clicks, trackpad swipes, and auto-turn
-    pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, playing: bool, scroll_p: f32, now: f32) -> HeroAction {
+    pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, playing: bool, scroll_p: f32, now: f32, auto_turn: bool) -> HeroAction {
         let mut action = HeroAction::None;
         if let Some(won) = self.gacha.tick(now) {
             action = HeroAction::Play(won);
@@ -355,7 +355,7 @@ impl Hero {
 
         // auto-advance when idle, unhovered, and near the top of the page
         let gacha_busy = self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha && !matches!(self.gacha.phase, GachaPhase::Idle));
-        if self.cards.len() > 1 && self.slide.is_none() && !over_hero && scroll_p <= 0.08 && !gacha_busy {
+        if auto_turn && self.cards.len() > 1 && self.slide.is_none() && !over_hero && scroll_p <= 0.08 && !gacha_busy {
             let delay = if self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha) { GACHA_AUTO_TURN_SECS } else { AUTO_TURN_SECS };
             if now - self.last_turn >= delay {
                 self.step(1, now);
@@ -439,7 +439,7 @@ impl Hero {
     }
 
     // true while the hero itself is continuously animating (a slide or the live gacha field on screen)
-    pub fn is_animating(&self, scroll_y: f32) -> bool {
+    pub fn is_animating(&self, scroll_y: f32, efficient: bool) -> bool {
         let p = (scroll_y / self.height).clamp(0.0, 1.0);
         if p >= 0.99 {
             return false;
@@ -447,7 +447,12 @@ impl Hero {
         if self.slide.is_some() {
             return true;
         }
-        self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha)
+        let moving = match self.gacha.phase {
+            GachaPhase::Idle => false,
+            GachaPhase::Rolling { .. } => true,
+            GachaPhase::Landed { started } => self.gacha.last_time - started < 1.1,
+        };
+        (!efficient || moving) && self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha)
     }
 
     // seconds until the hero wants to auto-advance to the next card, when idle near the top
@@ -484,14 +489,17 @@ impl Hero {
         }
 
         let (cover_req_w, cover_req_h) = (ART_W, ART_H);
-        // pre-warm adjacent hero covers so slides never flash blank
+        // the covers on either side are fetched early so slides never flash blank
         if self.cards.len() > 1 {
-            for step in [1isize, -1isize] {
-                let idx = ((self.index as isize + step).rem_euclid(self.cards.len() as isize)) as usize;
-                if let Some(url) = self.cards.get(idx).and_then(|c| c.thumbnail.as_deref()) {
-                    covers.get(url, cover_req_w, cover_req_h);
-                    covers.haze(url);
-                }
+            let count = self.cards.len();
+            let beside = |step: usize| self.cards[(self.index + step) % count].thumbnail.as_deref();
+            // the big copy only for the way it turns by itself, since each one is nine megabytes, and going back starts from the blurred one
+            if let Some(url) = beside(1) {
+                covers.get(url, cover_req_w, cover_req_h);
+                covers.haze(url);
+            }
+            if let Some(url) = beside(count - 1) {
+                covers.haze(url);
             }
         }
 
@@ -810,12 +818,12 @@ enum PreparedMedia {
 
 // a cover cropped to fit with its blurred copy faded over its lower stretch and over all of it by veil, moved by drift and zoom, and wipe fades the lot in from one side
 fn paint_cover(p: &mut Painter<'_>, rect: Rect, (sharp, haze): (Option<ImageId>, Option<ImageId>), drift_x: f32, zoom: f32, wipe: Option<((f32, f32), (f32, f32))>, veil: f32) {
-    let Some(sharp) = sharp else {
+    if sharp.is_none() && haze.is_none() {
         if wipe.is_none() {
-            p.scene.fill(rect, 0.0, Fill::Linear { from: (rect.x, rect.y), to: (rect.x, rect.bottom()), start: Color::rgba(0.14, 0.08, 0.16, 1.0), end: Color::BLACK });
+            p.scene.fill(rect, 0.0, Fill::Linear { from: (rect.x, rect.y), to: (rect.x, rect.bottom()), start: Color::WHITE.with_alpha(0.07), end: Color::TRANSPARENT });
         }
         return;
-    };
+    }
     let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
     let moved = drift_x.abs() > 0.05 || (zoom - 1.0).abs() > 0.001;
     if moved {
@@ -825,7 +833,14 @@ fn paint_cover(p: &mut Painter<'_>, rect: Rect, (sharp, haze): (Option<ImageId>,
     let local = |(x, y): (f32, f32)| (cx + (x - drift_x - cx) / zoom, cy + (y - cy) / zoom);
     let wipe = wipe.map(|(a, b)| (local(a), local(b)));
     let fit = cover_fit(rect, ART_W / ART_H);
-    p.scene.image_ramped(sharp, fit, 1.0, [wipe, None]);
+    // the small blurred copy is here long before the big one, so it holds the place and the sharp one fades in over it
+    let is_settled = sharp.is_some_and(|sharp| p.scene.arrived(sharp) >= 1.0);
+    if let Some(haze) = haze.filter(|_| !is_settled) {
+        p.scene.image_ramped(haze, fit, 1.0, [wipe, None]);
+    }
+    if let Some(sharp) = sharp {
+        p.scene.image_ramped(sharp, fit, 1.0, [wipe, None]);
+    }
     if let Some(haze) = haze {
         let edge = (local((rect.x, rect.bottom() - rect.h * 0.44)), local((rect.x, rect.bottom())));
         p.scene.image_ramped(haze, fit, 1.0, [wipe, Some(edge)]);

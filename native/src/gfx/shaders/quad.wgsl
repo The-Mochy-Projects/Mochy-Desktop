@@ -98,6 +98,13 @@ fn ramp(p: vec2<f32>, g: vec4<f32>) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// two ramps held against each other, or added up so a corner is whole where either of them is
+fn ramps(p: vec2<f32>, one: vec4<f32>, two: vec4<f32>, joined: bool) -> f32 {
+    let a = ramp(p, one);
+    let b = ramp(p, two);
+    return select(a * b, a + b - a * b, joined);
+}
+
 // interleaved gradient noise, smoother than a sin hash and it skips a sin() per pixel
 fn dither(p: vec2<f32>) -> f32 {
     let n = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
@@ -144,7 +151,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         color = in.color * textureSampleLevel(tex, samp, uv, 0.0).r;
     } else if (kind == KIND_IMAGE_RAMP) {
         let uv = mix(in.uv.xy, in.uv.zw, clamp(local, vec2(0.0), vec2(1.0)));
-        color = textureSampleLevel(tex, samp, uv, 0.0) * in.color.a * ramp(in.p, in.grad) * ramp(in.p, in.color2);
+        color = textureSampleLevel(tex, samp, uv, 0.0) * in.color.a * ramps(in.p, in.grad, in.color2, border > 0.0);
     } else if (kind == KIND_GLYPH_SWEEP) {
         let uv = mix(in.uv.xy, in.uv.zw, clamp(local, vec2(0.0), vec2(1.0)));
         let d = in.grad.zw - in.grad.xy;
@@ -156,7 +163,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let rounded = max(max(in.radii.x, in.radii.y), max(in.radii.z, in.radii.w)) > 0.0;
     if (rounded || (kind < KIND_IMAGE && (border > 0.0 || feather > 0.0))) {
         let center = in.rect.xy + in.rect.zw * 0.5;
-        var d = sd_round_box(in.p - center, in.rect.zw * 0.5, in.radii);
+        // a tilted picture rounds the corners it has after tilting
+        let from_middle = select(in.p - center, picture - in.rect.zw * 0.5, kind == KIND_IMAGE && in.grad.x != 0.0);
+        var d = sd_round_box(from_middle, in.rect.zw * 0.5, in.radii);
         if (border > 0.0) {
             d = abs(d + border * 0.5) - border * 0.5;
         }

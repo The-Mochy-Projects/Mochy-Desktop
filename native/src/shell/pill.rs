@@ -13,7 +13,8 @@ const PIECES: &str = "song previous play next line shuffle repeat queue lyrics p
 // a buffering cover breathes this many turns a second
 const BREATH: f32 = 4.0;
 
-pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, places: &Places) {
+// the cover is left out while it's flying into the full player
+pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, places: &Places, with_cover: bool) {
     let style = &places.styles.bar;
     if style.hidden() {
         return;
@@ -29,13 +30,18 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     if entrance.scale != 1.0 || entrance.opacity != 1.0 || entrance.x != 0.0 || entrance.y != 0.0 {
         bar = bar.scale(entrance.scale).opacity(entrance.opacity).offset(entrance.x, entrance.y);
     }
-    match shell.theme.paint_glass(accent, true) {
-        Some(glass) => {
-            bar = bar.bg(shell.theme.mini_tint(accent, Color::TRANSPARENT)).child(paint(move |p, rect| glass(p.scene, rect)).absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
-        }
-        None => {
-            if let Some(fill) = style.ink(crate::ui::Ink::Background) {
-                bar = bar.bg(shell.theme.mini_tint(accent, fill));
+    // on its way into the player it sits on the growing sheet, which has the glass by then
+    if !with_cover {
+        bar = bar.bare();
+    } else {
+        match shell.theme.paint_glass(accent, true) {
+            Some(glass) => {
+                bar = bar.bg(shell.theme.mini_tint(accent, Color::TRANSPARENT)).child(paint(move |p, rect| glass(p.scene, rect)).absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+            }
+            None => {
+                if let Some(fill) = style.ink(crate::ui::Ink::Background) {
+                    bar = bar.bg(shell.theme.mini_tint(accent, fill));
+                }
             }
         }
     }
@@ -45,11 +51,11 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     };
     let groups: Vec<&str> = content.split('/').collect();
     if let [only] = groups[..] {
-        bar = bar.children(line(shell, ui, scene.scale(), style, only));
+        bar = bar.children(line(shell, ui, scene.scale(), style, only, with_cover));
     } else {
         for (at, names) in groups.iter().enumerate() {
             let class = ["first", "middle", "last"][if at == 0 { 0 } else if at + 1 == groups.len() { 2 } else { 1 }];
-            bar = bar.child(group(shell, ui, scene.scale(), style, class, names));
+            bar = bar.child(group(shell, ui, scene.scale(), style, class, names, with_cover));
         }
     }
     let strip = row().w_full().h_full().justify_center().child(bar);
@@ -57,38 +63,38 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 }
 
 // one group, its rows stacked when it has more than one
-fn group<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, bar: &Style, class: &'static str, names: &str) -> El<'a> {
+fn group<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, bar: &Style, class: &'static str, names: &str, with_cover: bool) -> El<'a> {
     let style = ui.styled(Some(bar), "bar-group", class, None, States::NONE);
     let rows: Vec<&str> = names.split(',').collect();
     if let [only] = rows[..] {
-        return row().w(0.0).min_w(0.0).styled(&style).children(line(shell, ui, scale, &style, only));
+        return row().w(0.0).min_w(0.0).styled(&style).children(line(shell, ui, scale, &style, only, with_cover));
     }
     let mut stack = col().w(0.0).min_w(0.0).align_center().justify_center().styled(&style);
     for names in rows {
         let line_style = ui.styled(Some(&style), "bar-group", "row", None, States::NONE);
-        stack = stack.child(row().styled(&line_style).children(line(shell, ui, scale, &style, names)));
+        stack = stack.child(row().styled(&line_style).children(line(shell, ui, scale, &style, names, with_cover)));
     }
     stack
 }
 
-fn line<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style, names: &str) -> Vec<El<'a>> {
+fn line<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style, names: &str, with_cover: bool) -> Vec<El<'a>> {
     let mut before = "";
     let mut pieces = Vec::new();
     for name in names.split_whitespace() {
         // the line right after the way to the pages can leave together with it
         let name = if name == "line" && before == "nav" { "nav-line" } else { name };
-        pieces.extend(piece(shell, ui, scale, inside, name));
+        pieces.extend(piece(shell, ui, scale, inside, name, with_cover));
         before = name;
     }
     pieces
 }
 
-fn piece<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style, name: &str) -> Option<El<'a>> {
+fn piece<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style, name: &str, with_cover: bool) -> Option<El<'a>> {
     let has_song = shell.current.is_some();
     let pane = |shell: &Shell, tab| States::OPEN.when(shell.pane == Some(tab));
     let on = |on| States::SELECTED.when(on);
     match name {
-        "song" => Some(song(shell, ui, scale, inside)),
+        "song" => Some(song(shell, ui, scale, inside, with_cover)),
         "nav" => {
             let glyph = rail::page_glyph(shell.tab);
             button(ui, inside, "nav", "pill-nav", glyph, States::OPEN.when(shell.sheet.shows_pages()))
@@ -164,7 +170,7 @@ fn skip<'a>(ui: &mut Ui, inside: &Style, class: &'static str, me: &str, backward
 }
 
 // the cover and the words, which open the full player
-fn song<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style) -> El<'a> {
+fn song<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style, with_cover: bool) -> El<'a> {
     let me = id("pill-chip");
     let empty = States::EMPTY.when(shell.current.is_none());
     let chip = ui.style(Some(inside), "bar-song", Some(me), empty);
@@ -175,7 +181,7 @@ fn song<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style) -> El<'a
         Some(song) => (song.title.clone(), song.artist_names()),
         None => (crate::i18n::tr_str("Nothing playing").to_string(), crate::i18n::tr_str("Pick a song").to_string()),
     };
-    let art = song_cover(shell, ui, scale, &cover);
+    let art = song_cover(shell, ui, scale, &cover).opacity(if with_cover { 1.0 } else { 0.0 });
     let lines = col().min_w(0.0).styled(&words)
         .child(text_raw(title, title_style.text().lines(1)).styled(&title_style))
         .child(text_raw(artist, artist_style.text().lines(1)).styled(&artist_style));
@@ -193,7 +199,7 @@ fn song_cover<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, style: &Style) -> 
     let breath = ui.flag(id("pill-buffering"), shell.buffering(), 0.3);
     let pulse = 0.5 + 0.5 * (ui.time() * BREATH).sin();
     let dim = div().absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).bg(Color::BLACK.with_alpha(breath * (0.3 + 0.25 * pulse)));
-    div().size(size, size).no_shrink().radius(corner).clip().child(cover.stack(size, size, corner, empty)).child(dim)
+    div().sensor(id("pill-cover-box")).size(size, size).no_shrink().radius(corner).clip().child(cover.stack(size, size, corner, empty)).child(dim)
 }
 
 fn time<'a>(ui: &mut Ui, inside: &Style, seconds: f64) -> El<'a> {

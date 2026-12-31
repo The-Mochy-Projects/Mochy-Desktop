@@ -111,7 +111,11 @@ impl Anims {
             *tween = Tween { from: current, to: target, start: now, duration, curve, seen: true };
         }
         tween.seen = true;
-        (tween.value(now), now < tween.start + tween.duration)
+        // A newly visible, already settled widget has no transition to schedule.
+        if tween.from == tween.to || now >= tween.start + tween.duration {
+            return (target, false);
+        }
+        (tween.value(now), true)
     }
 
     // anything nobody asked about this frame is gone from screen, so it starts fresh if it comes back
@@ -159,6 +163,14 @@ mod tests {
         }
         // the ios curve is most of the way there by the middle
         assert!(Curve::Ios.at(0.5) > 0.85);
+    }
+
+    #[test]
+    fn a_stationary_widget_does_not_request_frames() {
+        let mut a = Anims::default();
+        assert_eq!(a.get(1, 1.0, 0.8, Curve::Ios, 0.0), (1.0, false));
+        assert!(a.get(1, 0.0, 0.8, Curve::Ios, 0.1).1);
+        assert_eq!(a.get(1, 0.0, 0.8, Curve::Ios, 1.0), (0.0, false));
     }
 
     #[test]

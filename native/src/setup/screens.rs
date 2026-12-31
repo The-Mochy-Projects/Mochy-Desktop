@@ -48,6 +48,8 @@ const STEPS: [&str; 4] = ["Install path", "Mochy Sync", "Import catalogue", "Cre
 pub(crate) enum Start {
     // the whole opening, on a new computer or with --setup
     Opening,
+    // Replay the welcome flow without offering another Windows installation.
+    Onboarding,
     // the installed copy going on where the setup file stopped, at the same spot on the screen
     Installed { at: (i32, i32) },
     // windows settings asked to remove mochy
@@ -148,7 +150,7 @@ impl Screens {
             screens.install = Some(InstallPage::new(super::windows::usual_places()));
             screens.installs = true;
         }
-        if start != Start::Opening {
+        if matches!(start, Start::Removal | Start::Installed { .. }) {
             screens.begin_at(if start == Start::Removal { Page::Remove } else { Page::SyncTitle });
         }
         Ok(screens)

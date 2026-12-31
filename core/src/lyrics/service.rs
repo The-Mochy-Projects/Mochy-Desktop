@@ -19,6 +19,8 @@ pub struct LyricsService {
     innertube: Arc<InnerTube>,
     cache: RwLock<HashMap<String, (LyricsOutcome, Instant)>>,
     chosen: RwLock<HashMap<String, (Lyrics, Instant)>>,
+    // what every source had for the last song the picker was opened on, so going from one to another doesn't ask again
+    scanned: RwLock<Option<(String, Vec<LyricsCandidate>)>>,
 }
 
 impl LyricsService {
@@ -29,6 +31,7 @@ impl LyricsService {
             innertube,
             cache: RwLock::new(HashMap::new()),
             chosen: RwLock::new(HashMap::new()),
+            scanned: RwLock::new(None),
         })
     }
 
@@ -110,7 +113,17 @@ impl LyricsService {
             existing.candidates = candidates.clone();
             *at = Instant::now();
         }
+        drop(cache);
+        if ordered_enabled.len() > 1 {
+            *self.scanned.write().await = Some((query.video_id, candidates.clone()));
+        }
         candidates
+    }
+
+    pub async fn scanned(&self, video_id: &str, provider: LyricsProvider) -> Option<Lyrics> {
+        let scanned = self.scanned.read().await;
+        let (_, found) = scanned.as_ref().filter(|(id, _)| id == video_id)?;
+        found.iter().find(|c| c.provider == provider).map(|c| c.lyrics.clone())
     }
 
     pub async fn choose(&self, lyrics: Lyrics, video_id: &str) {
@@ -134,6 +147,7 @@ impl LyricsService {
     }
 
     pub async fn clear_cache(&self) -> usize {
+        *self.scanned.write().await = None;
         let mut cache = self.cache.write().await;
         let n = cache.len();
         cache.clear();

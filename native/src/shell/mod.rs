@@ -14,6 +14,9 @@ mod mcp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod mpris_bridge;
 mod pages_menu;
+mod profile_menu;
+mod library_desk;
+mod sort_menu;
 mod pane;
 mod phone;
 mod phone_player;
@@ -31,8 +34,13 @@ pub(crate) mod romanize;
 pub(crate) mod settings;
 #[cfg(target_os = "windows")]
 mod smtc_bridge;
+mod settings_app;
 mod settings_integrations;
+mod settings_local;
+mod settings_look;
 mod settings_modules;
+mod settings_parts;
+mod settings_player;
 mod module_theme;
 mod module_parts;
 mod module_hub;
@@ -44,15 +52,20 @@ mod module_pages;
 mod module_motion;
 mod module_editor;
 mod settings_prefs;
+mod settings_quality;
+mod settings_search;
+mod settings_sound;
 mod playlist_form;
+mod player_flight;
 mod sheet;
 mod sleep_timer;
+mod soft_cover;
 mod song_details;
 mod steer;
 mod rail;
 mod toast;
 mod transition_picture;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod tray_bridge;
 mod update;
 mod volume;
@@ -61,7 +74,7 @@ pub use phone::Insets;
 pub use window_controls::WindowRequest;
 
 use crate::audio::Player;
-use crate::backend::{Backend, CollectionId, LibraryReply, LinkReply, Pixels, PlaylistEdit, Reply, StorageStats, Wake};
+use crate::backend::{Backend, CollectionId, LibraryReply, LinkReply, LyricsOffer, Pixels, PlaylistEdit, Reply, StorageStats, Wake};
 use alert::Alert;
 use integrations::Integrations;
 use mochy_core::lyrics::models::LyricsProvider;
@@ -69,9 +82,13 @@ use playback::PlayQueue;
 use crate::gfx::{Backdrop, Color, Edge, Gpu, Rect, Renderer, RuntimeShader, Scene, TextSystem};
 use crate::images::Images;
 use crate::pages::collection::{Action, CollectionPage};
+use crate::pages::sorting::Place;
 use crate::pages::hero::HeroAction;
 use crate::pages::home::{Feed, Home};
-use crate::pages::library::{LibraryAction, LibraryPage};
+use crate::pages::downloads::DownloadsPage;
+use crate::pages::library::LibraryPage;
+use crate::pages::library_head;
+use crate::pages::profile::ProfilePage;
 use crate::pages::local::{LocalAction, LocalPage};
 use crate::pages::shelves::Frame;
 use crate::pages::artist::{ArtistAction, ArtistView};
@@ -94,6 +111,8 @@ pub enum Tab {
     Local,
     Downloads,
     Search,
+    // your own page, opened from the menu under your picture
+    Profile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -154,7 +173,7 @@ pub struct Shell {
     pub(crate) mcp_advanced: bool,
     // the lyrics source people picked for this song (none is automatic), and which sources have lyrics for it
     pub(crate) lyrics_source: Option<LyricsProvider>,
-    pub(crate) lyrics_found: Option<(String, Vec<(LyricsProvider, i32)>)>,
+    pub(crate) lyrics_found: Option<(String, Vec<LyricsOffer>)>,
     lyrics_scanning: bool,
     // the lyrics source picker, the button it opened from, and that button kept while the picker fades out
     lyrics_menu: Option<Id>,
@@ -192,6 +211,10 @@ pub struct Shell {
     pub full_progress: Option<f32>,
     // where the pill was last drawn, which is where the full player grows from
     pill_rect: Option<Rect>,
+    // its cover, which is what flies into the player
+    pill_cover: Option<Rect>,
+    // how far open the player is, on a spring so a change of mind mid way carries on from where it was
+    full_spring: crate::ui::Spring,
     // the look that's on has no button for the rail, so mochy's mark opens and closes it
     pub(crate) mark_toggles: bool,
     // mochy's mark as the look draws it in the corner, none when it has no corner
@@ -220,6 +243,12 @@ pub struct Shell {
     // live youtube music video synced to the audio playhead and its eased edge colors for the player backdrop
     yt_video: Option<crate::video::YoutubeVideoPlayer>,
     pub(crate) yt_video_image: Option<crate::gfx::ImageId>,
+    // lining up can finish before the picture's stream arrives, so its answer waits here
+    early_video_offsets: Option<(String, String, Option<Vec<(f64, f64)>>)>,
+    // why the cover stays up instead of a music video, for which song, and since when, so the player can say so
+    video_note: Option<(String, VideoNote, std::time::Instant)>,
+    // the song whose videos were put away with "Don't show this video", so the menu can offer them back
+    videos_hidden_for: Option<String>,
     yt_ambient: player::VideoAmbient,
     col_canvas: Option<crate::canvas::CanvasPlayer>,
     col_canvas_image: Option<crate::gfx::ImageId>,
@@ -232,6 +261,7 @@ pub struct Shell {
     // decoded covers waiting to upload to the gpu, dripped a few per frame so bursts never hitch
     pending_images: VecDeque<(String, Option<Pixels>)>,
     // shared settings, storage stats and mochy link state
+    pub graphics: crate::gfx::Graphics,
     pub settings: AppSettings,
     pub storage: StorageStats,
     pub link_state: Option<LinkStateView>,
@@ -241,6 +271,8 @@ pub struct Shell {
     mirror_sig: u64,
     home: Home,
     library: LibraryPage,
+    downloads_page: DownloadsPage,
+    profile_page: ProfilePage,
     pub(crate) local: LocalPage,
     pub(crate) search: SearchPage,
     // the search field takes the keyboard the next time the search page draws
@@ -258,7 +290,7 @@ pub struct Shell {
     mpris: mpris_bridge::MprisState,
     #[cfg(target_os = "windows")]
     smtc: smtc_bridge::SmtcState,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     tray: tray_bridge::TrayState,
 }
 
@@ -391,6 +423,8 @@ impl Shell {
             clock_at: 0.0,
             full_progress: None,
             pill_rect: None,
+            pill_cover: None,
+            full_spring: crate::ui::Spring::default(),
             mark_toggles: false,
             mark: None,
             launch: None,
@@ -409,6 +443,9 @@ impl Shell {
             canvas_bg: None,
             yt_video: None,
             yt_video_image: None,
+            early_video_offsets: None,
+            video_note: None,
+            videos_hidden_for: None,
             yt_ambient: player::VideoAmbient::default(),
             col_canvas: None,
             col_canvas_image: None,
@@ -417,6 +454,7 @@ impl Shell {
             fp_controls_at: 0.0,
             volume: volume::VolumeUi::default(),
             pending_images: VecDeque::new(),
+            graphics: crate::gfx::Graphics::default(),
             settings: AppSettings::default(),
             storage: StorageStats::default(),
             link_state: None,
@@ -426,6 +464,8 @@ impl Shell {
             mirror_sig: 0,
             home: Home::new(gpu, renderer)?,
             library: LibraryPage::new(),
+            downloads_page: DownloadsPage::default(),
+            profile_page: ProfilePage::default(),
             local: LocalPage::new(),
             search: SearchPage::default(),
             focus_search: false,
@@ -441,19 +481,21 @@ impl Shell {
             mpris: mpris_bridge::MprisState::default(),
             #[cfg(target_os = "windows")]
             smtc: smtc_bridge::SmtcState::default(),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             tray: tray_bridge::TrayState::default(),
         })
     }
 
     pub fn open_settings(&mut self, cat: Option<&str>, sub: Option<&str>) {
-        let target = cat.and_then(settings_prefs::Category::from_str).unwrap_or(self.settings_ui.category);
+        let target = match (cat, sub) {
+            // modules and older links still ask for it by where it used to be
+            (Some("audiolab"), Some("quality")) => settings_prefs::Category::Quality,
+            _ => cat.and_then(settings_prefs::Category::from_str).unwrap_or(self.settings_ui.category),
+        };
         self.settings_ui.open_at(target, &self.backend);
         if let Some(s) = sub {
             match (target, s) {
                 (settings_prefs::Category::AudioLab, "eq") => self.settings_ui.audio_lab_sub = Some("eq"),
-                (settings_prefs::Category::AudioLab, "quality") => self.settings_ui.audio_lab_sub = Some("quality"),
-                (settings_prefs::Category::AudioLab, "transition") => self.settings_ui.audio_lab_sub = Some("transition"),
                 (settings_prefs::Category::Modules, page) => {
                     self.modules.open_at(page, self.theme.module_id());
                 }
@@ -553,7 +595,7 @@ impl Shell {
         self.profiles.sync_resources(gpu, renderer, &self.settings, marquee_wanted);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.poll_mpris();
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.poll_tray();
         #[cfg(target_os = "windows")]
         self.poll_smtc();
@@ -563,7 +605,10 @@ impl Shell {
                 self.warp = Some(shader);
             }
         }
-        if self.lyrics_bloom.is_none() && (self.full_open || self.full_progress.is_some() || self.pane == Some(PaneTab::Lyrics)) {
+        if self.lyrics_bloom.is_none()
+            && (self.full_open || self.full_progress.is_some() || self.pane == Some(PaneTab::Lyrics))
+            && matches!(self.shown_lyrics(), LyricsState::Found(lyrics) if lyrics.is_synced)
+        {
             if let Ok(shader) = renderer.shader(gpu, include_str!("../shaders/lyrics_bloom.agsl")) {
                 self.lyrics_bloom = Some(shader);
             }
@@ -610,16 +655,29 @@ impl Shell {
                         }
                     }
                 }
-                Reply::VideoStream { song_id, stream } => {
+                Reply::VideoStream { song_id, found, hidden, stream } => {
+                    if hidden > 0 {
+                        self.videos_hidden_for = Some(song_id.clone());
+                    } else if self.videos_hidden_for.as_deref() == Some(song_id.as_str()) {
+                        self.videos_hidden_for = None;
+                    }
                     if self.current.as_ref().is_some_and(|s| s.id == song_id) && settings_prefs::yt_video_enabled(&self.settings) {
                         if let Some(old) = self.yt_video.take() {
                             old.dispose(renderer);
                             self.yt_video_image = None;
                         }
                         self.yt_ambient.reset();
+                        if stream.is_none() {
+                            let note = if found { VideoNote::CouldntLoad } else { VideoNote::NoVideo };
+                            self.video_note = Some((song_id.clone(), note, std::time::Instant::now()));
+                        }
                         if let Some(info) = stream {
                             let hq = settings_prefs::canvas_high_quality(&self.settings);
-                            self.yt_video = Some(crate::video::YoutubeVideoPlayer::start(song_id, info, hq, self.wake.clone()));
+                            let player = crate::video::YoutubeVideoPlayer::start(song_id, info, hq, self.wake.clone());
+                            if let Some((_, _, offsets)) = self.early_video_offsets.take().filter(|(s, v, _)| *s == player.song_id() && *v == player.video_id()) {
+                                player.set_offsets(offsets);
+                            }
+                            self.yt_video = Some(player);
                         }
                     }
                 }
@@ -642,12 +700,16 @@ impl Shell {
             }
         }
         let mut uploaded = 0;
-        while uploaded < max_uploads {
+        let mut bytes = 0;
+        // A large cover can use the whole frame budget. Leave the rest for the next frame.
+        while uploaded < max_uploads && (max_uploads == usize::MAX || bytes < 4 * 1024 * 1024) {
             let Some((key, pixels)) = self.pending_images.pop_front() else { break };
+            bytes += pixels.as_ref().map_or(0, |p| p.rgba.len());
             self.images.accept(gpu, renderer, key, pixels);
             uploaded += 1;
         }
-        // manage synced youtube music video playback and edge color adaptation when enabled in the player menu
+        // both decoders follow the same setting, and only the one on screen makes a soft copy
+        let behind = settings_prefs::canvas_background_enabled(&self.settings);
         let yt_pos = self.position();
         let yt_paused = !self.playing();
         let want_yt = settings_prefs::yt_video_enabled(&self.settings)
@@ -661,6 +723,7 @@ impl Shell {
         } else if let Some(yt) = self.yt_video.as_mut() {
             let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden && !self.restricted;
             yt.sync_clock(yt_pos, yt_paused);
+            yt.set_background(showing && behind);
             yt.set_visible(showing);
             if showing {
                 self.yt_video_image = yt.upload(gpu, renderer);
@@ -681,9 +744,9 @@ impl Shell {
         } else if let Some(canvas) = self.canvas.as_mut() {
             // rest the animated cover while a youtube video is actively drawing frames over it
             let showing = (self.full_open || self.full_progress.is_some()) && !self.hidden && !self.restricted && self.yt_video_image.is_none();
-            let behind = settings_prefs::canvas_background_enabled(&self.settings);
-            canvas.set_visible(showing);
             canvas.set_background(showing && behind);
+            let needs_frame = self.canvas_image.is_none() || (behind && self.canvas_bg.is_none());
+            canvas.set_visible(showing && (!yt_paused || !settings_prefs::efficient_rendering(&self.settings) || needs_frame));
             if showing {
                 self.canvas_image = canvas.upload(gpu, renderer);
                 self.canvas_bg = if behind { canvas.upload_bg(gpu, renderer) } else { None };
@@ -726,11 +789,17 @@ impl Shell {
             }
             Reply::Image { key, pixels } => {
                 // drop decoded bitmaps that land while hidden so pending images never pile up in ram
-                if !self.hidden {
-                    while self.pending_images.len() >= 64 {
-                        self.pending_images.pop_front();
-                    }
+                if self.hidden {
+                    self.images.discard_pending(&key);
+                } else {
+                    // Bound decoded memory as well as count. Allow one large image to make progress.
                     self.pending_images.push_back((key, pixels));
+                    let mut bytes: usize = self.pending_images.iter().filter_map(|(_, p)| p.as_ref()).map(|p| p.rgba.len()).sum();
+                    while self.pending_images.len() > 64 || (bytes > 24 * 1024 * 1024 && self.pending_images.len() > 1) {
+                        let Some((old, pixels)) = self.pending_images.pop_front() else { break };
+                        bytes -= pixels.as_ref().map_or(0, |p| p.rgba.len());
+                        self.images.discard_pending(&old);
+                    }
                 }
             }
             Reply::Lyrics { song_id, lyrics, picked } => {
@@ -778,7 +847,8 @@ impl Shell {
                             self.backend.collection_canvas(key, col_data.title.clone(), col_data.subtitle.clone(), is_album, first, hq);
                         }
                     }
-                    page.loaded = Some(result);
+                    let none = HashMap::new();
+                    page.accept(result, self.library.snapshot().map_or(&none, |s| &s.plays));
                 }
             }
             Reply::Settings(s) => {
@@ -840,10 +910,7 @@ impl Shell {
             Reply::Artist { id, result } => {
                 sheet::artist_arrived(self, &id, result.as_ref().ok().map(|d| crate::pages::artist::artist_songs(&d.page)));
                 if let Some(view) = self.artist.as_mut().filter(|a| a.id == id) {
-                    if let Ok(data) = &result {
-                        view.name = data.page.artist.title.clone();
-                    }
-                    view.loaded = Some(result);
+                    view.accept(result);
                     let already_playing = self.artist_canvas.as_ref().is_some_and(|c| c.song_id() == id);
                     if !already_playing {
                         if let (Some(url), true) = (view.video().map(str::to_string), settings_prefs::animated_covers_enabled(&self.settings)) {
@@ -866,6 +933,10 @@ impl Shell {
                 }
             }
             Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
+            Reply::VideoOffset { song_id, video_id, offsets } => match self.yt_video.as_ref().filter(|v| v.song_id() == song_id && v.video_id() == video_id) {
+                Some(yt) => yt.set_offsets(offsets),
+                None => self.early_video_offsets = Some((song_id, video_id, offsets)),
+            },
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {
                 // keep only the newest pending gpu reply of each kind while hidden
                 self.deferred.retain(|prev| std::mem::discriminant(prev) != std::mem::discriminant(&gpu));
@@ -876,6 +947,7 @@ impl Shell {
 
     // the library and mochy link come on channels of their own
     fn take_side_replies(&mut self) {
+        settings_app::poll_removal(self);
         let library: Vec<LibraryReply> = self.backend.library_replies().collect();
         for reply in library {
             match reply {
@@ -885,7 +957,6 @@ impl Shell {
                     self.home.set_library(snapshot.clone());
                     self.library.accept(snapshot);
                 }
-                LibraryReply::CoverError(message) => self.toast(message),
             }
         }
         let link_events: Vec<LinkReply> = self.backend.link_replies().collect();
@@ -924,7 +995,7 @@ impl Shell {
     pub fn background(&mut self, time: f32) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.poll_mpris();
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.poll_tray();
         #[cfg(target_os = "windows")]
         self.poll_smtc();
@@ -938,7 +1009,7 @@ impl Shell {
         self.tick_clock(time);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.sync_mpris();
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.sync_tray();
         #[cfg(target_os = "windows")]
         self.sync_smtc();
@@ -1010,6 +1081,18 @@ impl Shell {
         romanize::unload_dictionary();
     }
 
+    // the soft copy of whatever moving cover is on screen, unless live backgrounds are switched off
+    fn live_background(&self) -> Option<soft_cover::SoftCover> {
+        if !settings_prefs::canvas_background_enabled(&self.settings) {
+            None
+        } else if self.yt_video_image.is_some() {
+            let video = self.yt_video.as_ref()?;
+            Some(soft_cover::SoftCover { image: video.background_image()?, aspect: video.background_aspect() })
+        } else {
+            self.canvas_image.and(self.canvas_bg).map(soft_cover::SoftCover::square)
+        }
+    }
+
     fn pause_decoders(&self) {
         for canvas in [self.canvas.as_ref(), self.col_canvas.as_ref(), self.artist_canvas.as_ref()].into_iter().flatten() {
             canvas.set_visible(false);
@@ -1043,8 +1126,8 @@ impl Shell {
     }
 
     // fetches lyrics and animated media skipped while a track changed in the background
-    fn resume_foreground_media(&mut self) {
-        if !self.bg_media_pending {
+    pub(crate) fn resume_foreground_media(&mut self) {
+        if !self.bg_media_pending || self.hidden {
             return;
         }
         let Some(song) = self.current.clone() else {
@@ -1071,7 +1154,7 @@ impl Shell {
 
     // whether hidden window ticks are needed at all, only while there's a song or timer to look after
     pub fn needs_background(&self) -> bool {
-        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running()
+        self.playing() || self.buffering() || self.play.want_now.is_some() || self.sleep_timer.is_running()
     }
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
@@ -1079,31 +1162,33 @@ impl Shell {
         if self.launch.is_some() {
             return Some(Duration::ZERO);
         }
+        let efficient = settings_prefs::efficient_rendering(&self.settings);
+        let save = self.settings_ui.save_at.map(|at| Duration::from_secs_f32((at - time).max(0.0)));
         if self.restricted {
             // while unfocused with background restriction on, skip decorative animations and tick slowly only when playing
             if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() {
-                return Some(Duration::from_secs(1));
+                return Some(save.unwrap_or(Duration::MAX).min(Duration::from_secs(1)));
             }
-            return None;
+            return save;
         }
         let closing_page = self.route_progress.is_none() && (self.closing_route.is_some() || (self.closing_artist.is_some() && self.route.is_none()));
         if !self.pending_images.is_empty() || self.full_progress.is_some() || closing_page {
             return Some(Duration::ZERO);
         }
         if self.buffering() {
-            return Some(Duration::ZERO);
+            return Some(if efficient { Duration::from_millis(33) } else { Duration::ZERO });
         }
         let synced_lyrics = matches!(self.shown_lyrics(), LyricsState::Found(f) if f.is_synced);
         // the phone's player only moves its lyrics while they're the view showing
         let lyrics_shown = !self.queue_open && (!self.phone || self.lyrics_open);
         if self.full_open {
-            if (self.playing() && lyrics_shown && synced_lyrics) || self.yt_ambient.is_fading(time) {
+            if (self.playing() && lyrics_shown && synced_lyrics) || (self.live_background().is_none() && self.yt_ambient.is_fading(time)) {
                 return Some(Duration::ZERO);
             }
         } else if self.playing() && self.pane == Some(PaneTab::Lyrics) && synced_lyrics {
             return Some(Duration::ZERO);
         }
-        let mut soonest: Option<Duration> = None;
+        let mut soonest = save;
         let mut push = |d: Duration| {
             soonest = Some(match soonest {
                 Some(cur) => cur.min(d),
@@ -1111,12 +1196,12 @@ impl Shell {
             });
         };
         if self.full_open {
-            if self.theme.has_animation() && settings_prefs::animations_enabled(&self.settings) {
-                push(Duration::from_millis(33));
+            if (!efficient || self.playing()) && self.theme.has_animation() && settings_prefs::animations_enabled(&self.settings) {
+                push(Duration::from_millis(if efficient { 50 } else { 33 }));
             }
             // the backdrop warp drifts gently over a 48px cover, so 30hz playing and 20hz paused look just as liquid at half the gpu cost
-            if self.settings.animated_backgrounds && self.yt_video_image.is_none() {
-                push(Duration::from_millis(if self.playing() { 33 } else { 50 }));
+            if self.settings.animated_backgrounds && self.yt_video_image.is_none() && self.live_background().is_none() && (!efficient || self.playing()) {
+                push(Duration::from_millis(if efficient { 42 } else if self.playing() { 33 } else { 50 }));
             }
             if let Some(left) = player::controls_hide_in(self, time) {
                 push(Duration::from_secs_f32(left.max(0.05)));
@@ -1130,14 +1215,16 @@ impl Shell {
                 push(Duration::from_millis(50));
             }
             if matches!(self.home.feed, Feed::Loading) {
-                return Some(Duration::ZERO);
+                return Some(if efficient { Duration::from_millis(42) } else { Duration::ZERO });
             }
             let scroll_y = ui.scroll_offset(id("home"));
-            if self.home.hero.is_animating(scroll_y) {
+            if self.home.hero.is_animating(scroll_y, efficient) {
                 return Some(Duration::ZERO);
             }
-            if let Some(secs) = self.home.hero.next_auto_turn(scroll_y, time) {
-                push(Duration::from_secs_f32(secs.max(0.05)));
+            if self.settings.hero_auto_turn && !ui.pointer_in(id("home-hero")) {
+                if let Some(secs) = self.home.hero.next_auto_turn(scroll_y, time) {
+                    push(Duration::from_secs_f32(secs.max(0.05)));
+                }
             }
         }
         if !self.full_open && self.tab == Tab::Local && self.local.scanning {
@@ -1167,7 +1254,7 @@ impl Shell {
 
     // true while something the screen needs is still on its way, like the feed or covers it asked for
     pub fn waiting(&self) -> bool {
-        matches!(self.home.feed, Feed::Loading) || self.images.loading() > 0 || !self.pending_images.is_empty() || matches!(self.lyrics, LyricsState::Finding)
+        matches!(self.home.feed, Feed::Loading) || self.images.loading() > 0 || self.images.is_fading() || !self.pending_images.is_empty() || matches!(self.lyrics, LyricsState::Finding)
     }
 
     pub fn open_menu_for_current(&mut self) {
@@ -1199,6 +1286,7 @@ impl Shell {
         self.images.end_frame(renderer);
         // picked up from the next frame, so a change in settings shows right away
         renderer.blur_quality = settings_prefs::blur_quality(&self.settings);
+        renderer.efficient = settings_prefs::efficient_rendering(&self.settings);
     }
 
     // what pill.rs and pane.rs ask for covers through
@@ -1308,7 +1396,7 @@ impl Shell {
 
     // the library on one of its tabs, for snapshots
     pub fn snapshot_library_filter(&mut self, filter: usize) {
-        let _ = self.library.handle(LibraryAction::Filter(filter), &self.backend);
+        self.library.tab = filter;
     }
 
     pub fn snapshot_search(&mut self, query: &str) {
@@ -1349,17 +1437,33 @@ impl Shell {
         }
     }
 
+    // covers that landed since the last frame come in softly instead of popping up
+    fn fade_covers(&mut self, ui: &mut Ui, scene: &mut Scene) {
+        let fades = if settings_prefs::animations_enabled(&self.settings) { self.images.fades() } else { Vec::new() };
+        if !fades.is_empty() {
+            ui.keep_moving();
+        }
+        scene.set_fades(fades);
+    }
+
     pub fn frame(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, time: f32) {
         let m = Metrics::new(scene.width(), scene.height(), self.phone, self.insets);
+        #[cfg(target_os = "macos")]
+        self.apply_mac_menu(ui);
+        self.fade_covers(ui, scene);
         self.tick_playback(time);
         self.tick_clock(time);
         self.step_launch(time);
         if !self.is_loading() {
+            if !self.phone && !self.settings_ui.open && !self.full_open && self.alert.is_none() && !self.sheet.is_open() && !self.profiles.gate {
+                ui.slide_list(id("rail-scroll"));
+            }
             self.handle_clicks(ui);
         }
         if let Some(action) = alert::clicked(self, ui) {
             self.alert_action(action);
         }
+        ui.show_scroll_bars(settings_prefs::scroll_bars(&self.settings));
         self.looks.wear(ui, &self.modules.list, &self.settings, (m.width, m.height));
         let still = !settings_prefs::animations_enabled(&self.settings);
         let pane = ui.flag(id("pane"), self.pane.is_some(), if still { 0.0 } else if self.pane.is_some() { 0.52 } else { 0.42 });
@@ -1368,8 +1472,13 @@ impl Shell {
         }
         let places = frame::places(self, ui, &m, pane);
         let (main, page) = (places.main, places.page);
-        let full = ui.flag(id("full-player"), self.full_open, if self.full_open { player::OPEN_SECS } else { player::CLOSE_SECS });
-        let full = self.full_progress.unwrap_or(full);
+        let full = if self.phone {
+            ui.flag(id("full-player"), self.full_open, if self.full_open { player::OPEN_SECS } else { player::CLOSE_SECS })
+        } else {
+            player_flight::step(&mut self.full_spring, ui, self.full_open, !still)
+        };
+        // the pill has to have been drawn once before anything can grow out of it
+        let full = self.full_progress.filter(|_| self.phone || self.pill_rect.is_some()).unwrap_or(if self.full_progress.is_some() { 0.0 } else { full });
         self.theme.apply_fonts(text, full > 0.5);
         self.theme.tick(time, self.current.as_ref().map(|song| song.id.as_str()), full > 0.001, self.playing(), self.current_liked());
         self.player.measure_theme_audio(self.theme.has_animation() && full > 0.001
@@ -1382,24 +1491,33 @@ impl Shell {
                 self.phone_page(ui, scene, text, main, page, &m, time);
             }
         } else if full < 0.999 {
-            self.main_page(ui, scene, text, &places, time);
-            if m.rail_allowed {
-                launch::rising(scene, self.risen(0), (-28.0, 0.0), |scene| rail::draw(self, ui, scene, text, &places));
-            }
-            if places.pane_beside && pane > 0.001 {
-                pane::draw(self, ui, scene, text, &m, &places, pane);
-            }
-            // the player comes in from whichever edge it sits at
-            let edge = if places.bar.y > m.height * 0.5 { 28.0 } else { -28.0 };
-            launch::rising(scene, self.risen(1), (0.0, edge), |scene| pill::draw(self, ui, scene, text, &places));
-            self.pill_rect = ui.rect(id("pill-body")).or(Some(places.bar));
-            if !places.pane_beside && pane > 0.001 {
-                pane::draw(self, ui, scene, text, &m, &places, pane);
-            }
+            let hidden = player_flight::Flight::new(self, full, places.bar, (m.width, m.height)).hides();
+            player_flight::sunk(scene, full, hidden, |scene| {
+                self.main_page(ui, scene, text, &places, time);
+                if m.rail_allowed {
+                    launch::rising(scene, self.risen(0), (-28.0, 0.0), |scene| rail::draw(self, ui, scene, text, &places));
+                }
+                if places.pane_beside && pane > 0.001 {
+                    pane::draw(self, ui, scene, text, &m, &places, pane);
+                }
+                // once it takes off the player draws the pill itself
+                if full <= 0.001 {
+                    // the player comes in from whichever edge it sits at
+                    let edge = if places.bar.y > m.height * 0.5 { 28.0 } else { -28.0 };
+                    launch::rising(scene, self.risen(1), (0.0, edge), |scene| pill::draw(self, ui, scene, text, &places, true));
+                    self.pill_rect = ui.rect_now(id("pill-body")).or(Some(places.bar));
+                    self.pill_cover = ui.rect_now(id("pill-cover-box"));
+                }
+                if !places.pane_beside && pane > 0.001 {
+                    pane::draw(self, ui, scene, text, &m, &places, pane);
+                }
+            });
         }
-        if full > 0.001 {
+        if full > 0.001 && m.phone {
             let from = self.pill_rect.unwrap_or(places.bar);
-            player::draw(self, ui, scene, text, m.width, m.height, full, from, time);
+            player::draw_phone(self, ui, scene, text, m.width, m.height, full, from, time);
+        } else if full > 0.001 {
+            player::draw(self, ui, scene, text, &places, full, time);
         }
         sheet::draw(self, ui, scene, text, m.width, m.height, scene.scale());
         playlist_form::draw(self, ui, scene, text, m.width, m.height, scene.scale());
@@ -1426,7 +1544,7 @@ impl Shell {
         self.push_player_mirror(false);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.sync_mpris();
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.sync_tray();
         #[cfg(target_os = "windows")]
         self.sync_smtc();
@@ -1486,6 +1604,7 @@ impl Shell {
             Tab::Library => "library",
             Tab::Local => "local-page",
             Tab::Downloads => "downloads-scroll",
+            Tab::Profile => "profile",
             Tab::Search if self.search.category.is_some() => "search-category",
             Tab::Search => "search",
         };
@@ -1560,7 +1679,9 @@ impl Shell {
 
     // escape, the mouse's back button and a two finger swipe right step back one layer at a time through settings, a menu, the remote, the queue, the player, then an open page
     fn step_back(&mut self) -> bool {
-        if self.settings_ui.open && self.phone && self.settings_ui.phone_page {
+        if self.alert.is_some() {
+            self.alert_action(alert::AlertAction::Dismiss);
+        } else if self.settings_ui.open && self.phone && self.settings_ui.phone_page {
             self.settings_ui.phone_page = false;
         } else if self.settings_ui.open {
             self.settings_ui.close(&self.backend);
@@ -1586,8 +1707,10 @@ impl Shell {
         } else if self.tab == Tab::Local && self.local.step_back() {
         } else if self.tab == Tab::Downloads {
             self.tab = Tab::Library;
-        } else if self.library.picker_open() {
-            self.library.close_picker();
+        } else if self.tab == Tab::Profile {
+            self.tab = Tab::Library;
+        } else if self.tab == Tab::Library && self.library.tab != 0 {
+            self.library.tab = 0;
         } else {
             return false;
         }
@@ -1639,15 +1762,11 @@ impl Shell {
             self.close_artist();
             self.backend.local_tracks();
         }
-        if nav(ui, "nav-downloads") || ui.clicked(id("library-downloads")) || ui.clicked(id("home-offline-downloads")) {
+        if nav(ui, "nav-downloads") || ui.clicked(id("home-offline-downloads")) {
             self.show_downloads();
         }
         if ui.clicked(id("rail-liked")) {
-            self.tab = Tab::Library;
-            self.close_route();
-            self.close_artist();
-            self.library.close_picker();
-            let _ = self.library.handle(LibraryAction::Filter(2), &self.backend);
+            library_desk::open_tab(self, Some(ui), library_head::LIKED);
         }
         if ui.clicked(id("rail-new")) {
             playlist_form::open_new(self, Vec::new());
@@ -1721,7 +1840,7 @@ impl Shell {
             self.open_settings(None, None);
         }
         if ui.clicked(id("rail-profile")) {
-            self.open_settings(Some("profiles"), None);
+            sheet::open_plain(self, sheet::Page::Profile, id("rail-profile"));
         }
         if ui.clicked(id("pill-like")) {
             self.toggle_like();
@@ -1899,13 +2018,14 @@ impl Shell {
         let fade_id = sub(id("artist-canvas-fade"), id(&view.id));
         let fade = ui.flag(fade_id, live.is_some(), if settings_prefs::animations_enabled(&self.settings) { 0.6 } else { 0.0 });
         let clicked_rect = ui.clicked_rect();
+        let (playing, sounding) = (self.current.as_ref().map(|s| s.id.clone()), self.playing());
         let (action, picks) = {
             let mut covers = Covers::new(&mut self.images, &self.backend, scale);
-            let (el, action) = view.view(ui, &mut covers, &frame, main, live, fade);
+            let (el, action) = view.view(ui, &mut covers, &frame, main, live, fade, playing.as_deref(), sounding);
             ui.render(scene, text, el, main);
             (action, covers.take())
         };
-        let songs = view.songs();
+        let songs = if matches!(action, ArtistAction::Radio) { view.songs() } else { Vec::new() };
         let reload = view.id.clone();
         if closing {
             self.closing_artist = Some(view);
@@ -1921,11 +2041,12 @@ impl Shell {
                 }
                 self.backend.artist(&reload);
             }
-            ArtistAction::Play(list, shuffle) => {
+            ArtistAction::TogglePlay => self.toggle_play(),
+            ArtistAction::Play(list, at, shuffle) => {
                 if list.is_empty() {
                     self.toast("There aren't any songs to play here yet.".into());
                 } else {
-                    self.play_list(list, 0);
+                    self.play_list(list, at);
                     if shuffle {
                         self.set_shuffle(true);
                     }
@@ -1966,7 +2087,7 @@ impl Shell {
                     return;
                 }
                 let playing = self.playing();
-                match self.home.update_hero(ui, self.current.as_ref(), playing, time) {
+                match self.home.update_hero(ui, self.current.as_ref(), playing, time, self.settings.hero_auto_turn) {
                     HeroAction::Play(song) => self.pick(song),
                     HeroAction::TogglePlay => self.toggle_play(),
                     HeroAction::Open(opened) => self.open(opened, clicked_rect),
@@ -1984,23 +2105,7 @@ impl Shell {
                 launch::rising(scene, risen, (0.0, 0.0), |scene| ui.render(scene, text, view, main));
                 self.follow(picks, ui, clicked_rect);
             }
-            Tab::Library => {
-                let mut covers = Covers::new(&mut self.images, &self.backend, scale);
-                let (view, action) = self.library.view(ui, &mut covers, &frame);
-                ui.render(scene, text, view, main);
-                let picks = covers.take();
-                match action {
-                    LibraryAction::Play(songs, i) => self.play_list(songs, i),
-                    LibraryAction::Menu(item) => sheet::open_item(self, item, id("pointer-menu"), ui.input.pointer),
-                    LibraryAction::NewPlaylist => playlist_form::open_new(self, Vec::new()),
-                    other => {
-                        if let Some(opened) = self.library.handle(other, &self.backend) {
-                            self.open(opened, clicked_rect);
-                        }
-                    }
-                }
-                self.follow(picks, ui, clicked_rect);
-            }
+            Tab::Library => library_desk::library(self, ui, scene, text, main, frame, clicked_rect),
             Tab::Local => {
                 let folders = self.settings.shared_folders.clone();
                 let files = self.settings.local_files.clone();
@@ -2034,40 +2139,8 @@ impl Shell {
                 }
                 self.follow(picks, ui, clicked_rect);
             }
-            Tab::Downloads => {
-                use crate::pages::downloads::{self, Action};
-                let entries = self.backend.downloads.rows();
-                let playlists = self.backend.downloads.playlists();
-                let mut covers = Covers::new(&mut self.images, &self.backend, scene.scale());
-                let (view, action) = downloads::view(ui, &mut covers, &entries, &playlists, &frame);
-                ui.render(scene, text, view, main);
-                match action {
-                    Some(Action::Play(songs, index)) => {
-                        if self.steer.is_some() {
-                            self.backend.link_remote_stop();
-                            if let Some(state) = &mut self.link_state {
-                                state.remote = None;
-                            }
-                            steer::follow(self);
-                        }
-                        self.play_list_local(songs, index);
-                    }
-                    Some(Action::Remove { id, cancel }) => self.backend.remove_download(id, cancel),
-                    Some(Action::Retry(song)) => self.backend.download_song(song, settings_prefs::high_quality_stream(&self.settings)),
-                    Some(Action::RetryPlaylist(playlist)) => self.backend.download_playlist(playlist, None, settings_prefs::high_quality_stream(&self.settings)),
-                    Some(Action::RetryLyrics(id)) => {
-                        self.backend.retry_download_lyrics(id);
-                        self.toast("Looking for missing lyrics…".into());
-                    }
-                    Some(Action::SaveCovers) => {
-                        self.backend.save_download_covers();
-                        self.toast("Saving missing covers…".into());
-                    }
-                    Some(Action::ImportLyrics(song)) => self.backend.import_lyrics(song),
-                    Some(Action::Ungroup(id)) => self.backend.ungroup_download(id),
-                    None => {}
-                }
-            }
+            Tab::Downloads => library_desk::downloads(self, ui, scene, text, main, frame),
+            Tab::Profile => profile_menu::page(self, ui, scene, text, main, frame, clicked_rect),
             Tab::Search => {
                 if std::mem::take(&mut self.focus_search) {
                     ui.focus(id(crate::pages::search::FIELD));
@@ -2141,7 +2214,8 @@ impl Shell {
             page.top_fade(ui, scene, main, theme);
             action
         };
-        let songs = page.songs().to_vec();
+        // copying a thousand songs costs more than drawing them, so it only happens when something was pressed
+        let songs = if matches!(action, Action::None | Action::Back | Action::Retry | Action::Sort) { Vec::new() } else { page.songs().to_vec() };
         let reload = page.opened.id.clone();
         if is_closing {
             self.closing_route = Some(page);
@@ -2162,13 +2236,14 @@ impl Shell {
                 self.play_list(songs, 0);
                 self.set_shuffle(true);
             }
+            Action::Sort => sheet::open_plain(self, sheet::Page::Sort(Place::Collection), id("collection-sort")),
             Action::Download => {
-                if let (CollectionId::Playlist(id), Some(Ok(collection))) = (reload, self.route.as_ref().and_then(|page| page.loaded.as_ref())) {
+                if let (CollectionId::Playlist(id) | CollectionId::Album(id), Some(Ok(collection))) = (reload, self.route.as_ref().and_then(|page| page.loaded.as_ref())) {
                     self.backend.download_playlist(crate::downloads::DownloadPlaylist {
                         id, title: collection.title.clone(), songs, cover: collection.cover.clone(), cover_file: None,
-                    }, collection.continuation.clone(), settings_prefs::high_quality_stream(&self.settings));
+                    }, collection.continuation.clone(), settings_prefs::download_wish(&self.settings));
                     self.show_downloads();
-                    self.toast("Preparing playlist download…".into());
+                    self.toast("Preparing your download…".into());
                 }
             }
             Action::Menu(i, at_pointer) => {
@@ -2177,5 +2252,65 @@ impl Shell {
                 }
             }
         }
+    }
+}
+
+// why there's no music video over the cover
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum VideoNote {
+    // youtube had no video for the song
+    NoVideo,
+    // there's one, but youtube wouldn't hand out its stream just now
+    CouldntLoad,
+    // the video found doesn't sound like the song, a live cut or a remix, so it isn't shown
+    DoesntMatch,
+    // the listener put the video away for this song, and another is being looked for
+    Hidden,
+}
+
+impl Shell {
+    // the video showing over the cover of the song playing, if one is
+    pub(crate) fn showing_video_id(&self) -> Option<String> {
+        let song = self.current.as_ref()?;
+        self.yt_video.as_ref().filter(|v| v.song_id() == song.id && !v.doesnt_match()).map(|v| v.video_id().to_string())
+    }
+
+    // puts the video away for this song from now on: the cover comes back at once, and another video is
+    // looked for in its place
+    pub(crate) fn hide_video(&mut self) {
+        let (Some(song), Some(video_id)) = (self.current.clone(), self.showing_video_id()) else { return };
+        if let Some(yt) = self.yt_video.as_ref() {
+            // the same as a video that isn't the song: the cover stays up until the next one comes
+            yt.set_offsets(None);
+        }
+        self.video_note = Some((song.id.clone(), VideoNote::Hidden, std::time::Instant::now()));
+        self.backend.video_stream_without(song, settings_prefs::canvas_high_quality(&self.settings), video_id);
+    }
+
+    // whether videos were put away for the song playing
+    pub(crate) fn has_hidden_videos(&self) -> bool {
+        self.current.as_ref().is_some_and(|s| self.videos_hidden_for.as_deref() == Some(s.id.as_str()))
+    }
+
+    // lets the song's put away videos show again
+    pub(crate) fn unhide_videos(&mut self) {
+        let Some(song) = self.current.clone() else { return };
+        self.videos_hidden_for = None;
+        self.toast("Hidden videos can show again for this song.".into());
+        self.backend.video_stream_unhidden(song, settings_prefs::canvas_high_quality(&self.settings));
+    }
+
+    // what to say about the missing music video for the song playing, and how long ago that became known
+    pub(crate) fn video_note(&mut self) -> Option<(VideoNote, f32)> {
+        let song = self.current.as_ref()?.id.clone();
+        if !settings_prefs::yt_video_enabled(&self.settings) {
+            return None;
+        }
+        let unmatched = self.yt_video.as_ref().is_some_and(|v| v.song_id() == song && v.doesnt_match());
+        let known = self.video_note.as_ref().filter(|(s, _, _)| *s == song).map(|(_, note, _)| *note);
+        if unmatched && !matches!(known, Some(VideoNote::DoesntMatch | VideoNote::Hidden)) {
+            self.video_note = Some((song.clone(), VideoNote::DoesntMatch, std::time::Instant::now()));
+        }
+        self.video_note.as_ref().filter(|(s, _, _)| *s == song).map(|(_, note, since)| (*note, since.elapsed().as_secs_f32()))
     }
 }

@@ -7,8 +7,10 @@ mod downloads;
 mod firewall;
 mod gfx;
 mod i18n;
+mod i18n_pages;
 #[cfg(target_os = "linux")]
 mod gnome_panel;
+mod h264;
 mod images;
 mod importer;
 mod imports;
@@ -36,11 +38,15 @@ mod transport;
 mod tray_types;
 #[cfg(target_os = "linux")]
 mod tray;
-#[cfg(windows)]
-#[path = "tray_windows.rs"]
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "tray_native.rs"]
 mod tray;
 mod ui;
 mod video;
+#[cfg(target_os = "macos")]
+mod video_chip;
+mod video_memory;
+mod video_sync;
 mod widgets;
 
 use std::sync::{Arc, Mutex};
@@ -337,7 +343,7 @@ struct Running {
     edge: Option<ResizeDirection>,
     chrome_pressed: Option<(Instant, (f32, f32))>,
     close_requested: bool,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     tray: TrayWindow,
     // the finger on the glass on a touch screen, how fast a flicked list is still gliding, and whether the pointer goes once the finger's gone
     finger: Option<Finger>,
@@ -352,7 +358,7 @@ struct Running {
 }
 
 // the window hidden to the tray, and its size and maximised state for bringing it back the way it was
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Default)]
 struct TrayWindow {
     hidden: bool,
@@ -451,7 +457,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 r.focused = focused;
                 if focused {
-                    #[cfg(any(target_os = "linux", windows))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     r.shell.set_tray_window_visible(true);
                     r.unfocused_since = None;
                     r.surface_occluded = false;
@@ -665,6 +671,7 @@ impl ApplicationHandler for App {
                 }
                 r.sync_background_state();
                 if !r.is_hidden() {
+                    r.dirty = false;
                     r.frame();
                 }
             }
@@ -674,10 +681,8 @@ impl ApplicationHandler for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
         if let Some(r) = &mut self.running {
+            // about_to_wait coalesces replies and input into a single redraw.
             r.dirty = true;
-            if !r.is_hidden() {
-                r.queue_redraw();
-            }
         }
     }
 
@@ -700,7 +705,7 @@ impl ApplicationHandler for App {
         if let Some(token) = self.pending_raise.lock().ok().and_then(|mut p| p.take()) {
             r.raise_window(event_loop, token);
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(token) = r.tray.pending_show.take() {
             r.show_window(event_loop, token);
         }
@@ -814,13 +819,14 @@ impl Running {
         let text = gfx::TextSystem::new_fast(wake.clone());
         let mut renderer = gfx::Renderer::new(&gpu, &text);
         let mut shell = shell::Shell::new(&gpu, &mut renderer, wake)?;
+        shell.graphics = gfx::Graphics::new(&gpu, &surface);
         shell.begin_launch(&gpu, &mut renderer, window.scale_factor() as f32, None);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let shell = {
             let mut shell = shell;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             shell.start_mpris();
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             shell.start_tray();
             shell
         };
@@ -861,7 +867,7 @@ impl Running {
             edge: None,
             chrome_pressed: None,
             close_requested: false,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             tray: TrayWindow::default(),
             finger: None,
             fling: None,
@@ -874,18 +880,18 @@ impl Running {
     }
 
     fn is_hidden(&self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let in_tray = self.tray.hidden;
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let in_tray = false;
         self.window.is_none() || self.surface.is_none() || self.os_occluded || self.surface_occluded || self.minimized || self.frame_stalled || in_tray
     }
 
     // a tray show waiting for the event loop, which is the only thing that can build a window
     fn show_pending(&self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let pending = self.tray.pending_show.is_some();
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let pending = false;
         pending
     }
@@ -1141,7 +1147,9 @@ impl Running {
                 return;
             }
             Some(wgpu::CurrentSurfaceTexture::Timeout) => {
-                if !self.focused {
+                if self.focused {
+                    self.next_wake = Some(Instant::now() + CAPPED_FRAME);
+                } else {
                     self.surface_occluded = true;
                     self.sync_background_state();
                 }
@@ -1233,9 +1241,9 @@ impl Running {
                 }
             }
             (shell::WindowRequest::Quit, _) => self.close_requested = true,
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             (shell::WindowRequest::Hide, _) => self.hide_to_tray(),
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             (shell::WindowRequest::Show, _) => self.tray.pending_show = Some(self.shell.take_tray_activation_token()),
             // the rest come from buttons drawn on the window, so there's always one to act on
             (_, None) => {}
@@ -1254,7 +1262,7 @@ impl Running {
 
     // closing hides the window to the tray instead when that's turned on, true when it did
     fn close_to_tray(&mut self) -> bool {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.shell.should_close_to_tray() {
             self.hide_to_tray();
             return true;
@@ -1265,11 +1273,11 @@ impl Running {
     // brings the existing window back to the front when a second launch hands off to this one
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn raise_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             self.show_window(event_loop, token);
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = (event_loop, token);
             if let Some(window) = self.window.clone() {
@@ -1287,7 +1295,7 @@ impl Running {
     }
 
     // hides the window and keeps the music going, and wayland, which can't hide a window, has it destroyed and rebuilt on show
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn hide_to_tray(&mut self) {
         let Some(window) = self.window.take() else { return };
         self.remember_window(&window);
@@ -1306,7 +1314,7 @@ impl Running {
             window.set_visible(false);
             self.window = Some(window);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             window.set_visible(false);
             self.window = Some(window);
@@ -1316,12 +1324,12 @@ impl Running {
     }
 
     // brings the window back from the tray or a minimise, building a new one where wayland's had to go
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn show_window(&mut self, event_loop: &ActiveEventLoop, token: Option<String>) {
         #[cfg(not(target_os = "linux"))]
         let _ = (event_loop, token);
         if let Some(window) = self.window.clone() {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 window.set_visible(true);
                 window.set_minimized(false);
@@ -1371,7 +1379,7 @@ impl Running {
     }
 
     // the window is on screen again, so drawing picks up where it left off
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn shown(&mut self) {
         self.tray.hidden = false;
         self.minimized = false;
@@ -1386,7 +1394,7 @@ impl Running {
     }
 
     // the size and maximised state to rebuild the window with, the unmaximised size so restoring later still works
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn remember_window(&mut self, window: &Window) {
         self.tray.maximized = window.is_maximized();
         let size = window.inner_size();
@@ -1736,7 +1744,7 @@ mod diag {
     }
 }
 
-// --snapshot out.png saves a frame, --bench n times n, and both take --scale --time --size --scroll --filter (library tab) --open-playlist id --scroll-collection --sidebar --pane --tab --pick --open --full --full-at --queue --pointer x,y and --phone with --insets top,bottom and --lyrics for the iphone layout
+// --snapshot out.png saves a frame, --bench n times n, and both take --scale --time --size --scroll --filter (library tab) --open-playlist id --scroll-collection --sidebar --scroll-sidebar --pane --tab --pick --open --full --full-at --queue --pointer x,y and --phone with --insets top,bottom and --lyrics for the iphone layout
 fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let number = |name: &str, default: f32| value(name).and_then(|v| v.parse().ok()).unwrap_or(default);
@@ -1787,6 +1795,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         Some("local") => shell::Tab::Local,
         Some("downloads") => shell::Tab::Downloads,
         Some("search") => shell::Tab::Search,
+        Some("profile") => shell::Tab::Profile,
         _ => shell::Tab::Home,
     };
     let t_ui0 = Instant::now();
@@ -1907,6 +1916,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         shell.full_progress = Some(value("--full-at").and_then(|v| v.parse().ok()).unwrap_or(1.0));
     }
     if flag("--settings") {
+        shell.graphics = gfx::Graphics::headless(&gpu);
         shell.open_settings(value("--settings-cat").map(String::as_str), value("--settings-sub").map(String::as_str));
     }
     draw(&mut ui, &mut shell, time - 2.0);
@@ -1934,9 +1944,15 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         shell.snapshot_library_filter(filter);
         draw(&mut ui, &mut shell, time - 1.8);
     }
-    // --scroll moves the page on the open tab, home or library
-    let page = if value("--tab").map(String::as_str) == Some("library") { "library" } else { "home" };
+    // --scroll moves the page on the open tab
+    let page = match value("--tab").map(String::as_str) {
+        Some("downloads") => "downloads-scroll",
+        Some(tab @ ("library" | "profile" | "search")) => tab,
+        _ => "home",
+    };
     ui.scroll_to(ui::id(page), number("--scroll", 0.0));
+    ui.scroll_to(ui::id("rail-scroll"), number("--scroll-sidebar", 0.0));
+
     // --scroll-collection moves the song list of an album or playlist page opened with --open-playlist
     ui.scroll_to(ui::id("collection-rows"), number("--scroll-collection", 0.0));
     draw(&mut ui, &mut shell, time - 1.0);

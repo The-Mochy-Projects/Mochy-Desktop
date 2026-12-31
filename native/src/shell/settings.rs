@@ -2,46 +2,27 @@
 
 use super::devices;
 use super::settings_integrations::{self, IntegrationsUi};
-use super::settings_prefs::{
-    animated_covers_enabled, animations_enabled, autoplay_enabled, background_restriction_enabled, blur_enabled, blur_quality, build_eq_settings,
-    canvas_background_enabled, canvas_high_quality, element_blur_enabled, eq_gains, high_bloom_enabled, pref_bool, pref_f32, pref_str,
-    romanize_enabled, search_matches, set_eq_gains, set_pref, square_player, yt_video_enabled, Category, EQ_FREQS, EQ_LABELS, EQ_PRESETS,
-};
-use super::transition_picture;
-use super::Shell;
-use crate::audio::eq::curve_db;
-use crate::backend::format_bytes;
-use crate::gfx::{BlurQuality, Color, Fill, ImageId, Rect, Scene, TextSystem};
+use super::settings_prefs::{animations_enabled, profile_name, Category};
+use super::settings_search::{self, search_matches, Found};
+use super::{settings_app, settings_local, settings_look, settings_player, settings_quality, settings_sound, Shell};
+use crate::gfx::{Color, Rect, Scene, TextSystem};
 use crate::i18n::tr;
 use crate::importer::{Around, ImporterUi, COVER};
 use crate::theme::{bold, font, SETTINGS, SETTINGS_CARD, TEXT, TEXT_SECONDARY, TEXT_TERTIARY};
-use crate::ui::{col, div, icon, id, id_at, paint, row, text, El, Id, Painter, Ui};
-use crate::widgets::{bounce, hover, slider, text_field, toggle_switch, TextFieldOpts};
-use mochy_core::library::AppSettings;
-use serde_json::json;
+use crate::ui::{col, div, icon, id, id_at, image, row, text, text_raw, El, Id, Ui};
+use crate::widgets::{bounce, hover, picked, slider, text_field, toggle_switch, TextFieldOpts};
 use std::borrow::Cow;
 
 const BADGE_BG: Color = Color::hex(0xe8e8ea);
 const BADGE_INK: Color = Color::hex(0x111111);
 const CLOSE_BG: Color = Color::hex(0x4e4e4e);
 const DANGER: Color = Color::hex(0xff8a80);
-const GREEN: Color = Color::hex(0x4ade80);
 
 const SIDEBAR_GROUPS: &[(&str, &[Category])] = &[
-    ("Audio", &[Category::AudioLab, Category::Playback, Category::Local]),
-    ("Appearance", &[Category::NowPlaying, Category::Appearance, Category::Behavior]),
-    (
-        "System",
-        &[
-            Category::Profiles,
-            Category::Devices,
-            Category::Integrations,
-            Category::Modules,
-            Category::Import,
-            Category::Storage,
-            Category::Advanced,
-        ],
-    ),
+    ("Playing music", &[Category::AudioLab, Category::Quality, Category::Playback]),
+    ("Look", &[Category::NowPlaying, Category::Appearance, Category::Modules]),
+    ("Your music", &[Category::Import, Category::Local, Category::Devices, Category::Integrations]),
+    ("App", &[Category::Behavior, Category::Storage, Category::Advanced]),
 ];
 
 pub(crate) struct SettingsUi {
@@ -57,7 +38,10 @@ pub(crate) struct SettingsUi {
     // the room around a page, for one that paints out to the pane's edges
     pub(super) pane_pad: (f32, f32, f32, f32),
     // typing saves a moment after the last key, so each letter isn't a write to disk
-    save_at: Option<f32>,
+    pub(super) save_at: Option<f32>,
+    pub(super) removal: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    // the row a search led to, lit until it has been seen
+    pub(super) found: Option<Found>,
     // on a phone the list of categories shows first and a tap opens one, and once settings cover the screen the page under them rests
     pub phone_page: bool,
     pub phone_covers: bool,
@@ -76,6 +60,8 @@ impl Default for SettingsUi {
             window: (0.0, 1.0),
             pane_pad: (0.0, 0.0, 0.0, 0.0),
             save_at: None,
+            removal: None,
+            found: None,
             phone_page: false,
             phone_covers: false,
         }
@@ -88,6 +74,7 @@ impl SettingsUi {
         self.category = cat;
         self.phone_page = true;
         self.audio_lab_sub = None;
+        self.found = None;
         self.devices.reset_sub();
         self.integrations.reset();
         self.importer.reset();
@@ -143,16 +130,15 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     // scrim captures pointer clicks outside the card
     ui.render(scene, text_system, div().id(id("sp-scrim")).w_full().h_full(), full);
 
-    let card_w = (w - 48.0).min(980.0).max(580.0);
-    let card_h = (h - 56.0).min(720.0).max(460.0);
+    let card_w = (w - 48.0).min(1060.0).max(580.0);
+    let card_h = (h - 48.0).min(780.0).max(460.0);
     let card_rect = Rect::new((w - card_w) * 0.5, (h - card_h) * 0.5, card_w, card_h);
 
     let mut dirty_settings = false;
-    let mut reset_defaults = false;
-    let sidebar_w = (card_w * 0.30).clamp(240.0, 306.0);
-    let sidebar = build_sidebar(shell, ui, sidebar_w, (44.0, 16.0, 0.0, 22.0));
-    let right = build_right_pane(shell, ui, &mut dirty_settings, &mut reset_defaults, (64.0, 44.0, 48.0, 40.0), None);
-    apply_changes(shell, ui, dirty_settings, reset_defaults);
+    let sidebar_w = (card_w * 0.32).clamp(250.0, 336.0);
+    let sidebar = build_sidebar(shell, ui, sidebar_w, (36.0, 18.0, 0.0, 22.0));
+    let right = build_right_pane(shell, ui, &mut dirty_settings, (52.0, 44.0, 48.0, 40.0), None);
+    apply_changes(shell, ui, dirty_settings);
 
     let close_id = id("sp-close");
     let ch = hover(ui, close_id);
@@ -184,6 +170,9 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .child(close_btn);
 
     ui.render(scene, text_system, card, card_rect);
+    let pane = pane_id(shell);
+    let beside = Rect::new(card_rect.x + sidebar_w, card_rect.y, card_w - sidebar_w, card_h);
+    settings_search::glow(&mut shell.settings_ui.found, ui, scene, pane, beside);
 }
 
 // a change still waiting to be saved goes to disk once its moment has passed or the settings close, before anything can return early
@@ -192,8 +181,6 @@ fn save_if_due(shell: &mut Shell, ui: &mut Ui) {
     if shell.settings_ui.save_at.is_some_and(|at| now >= at || !shell.settings_ui.open) {
         shell.settings_ui.save_at = None;
         shell.backend.update_settings(shell.settings.clone());
-    } else if shell.settings_ui.save_at.is_some() {
-        ui.keep_moving();
     }
 }
 
@@ -202,54 +189,46 @@ fn nav_clicks(shell: &mut Shell, ui: &mut Ui) {
     if !shell.settings_ui.open {
         return;
     }
-    let prev_cat = shell.settings_ui.category;
-    for cat in Category::ALL {
-        if ui.clicked(id_at("sp-cat", cat as usize)) {
-            if prev_cat == Category::Devices && cat != Category::Devices && shell.settings_ui.devices.is_pairing() {
-                shell.backend.link_close_pairing();
-            }
-            shell.settings_ui.category = cat;
-            shell.settings_ui.phone_page = true;
-            shell.settings_ui.audio_lab_sub = None;
-            shell.settings_ui.devices.reset_sub();
-            shell.settings_ui.integrations.reset();
-            shell.settings_ui.importer.reset();
-            shell.modules.go(super::settings_modules::Page::Hub);
-            if cat == Category::Storage {
-                shell.backend.storage_stats();
-            } else if cat == Category::Devices {
-                shell.backend.link_state();
-            }
-        }
+    if let Some(cat) = Category::ALL.into_iter().find(|cat| ui.clicked(id_at("sp-cat", *cat as usize))) {
+        show(shell, cat, None);
     }
-    // search result clicks jump straight into the matching category/subpage
+    // a search result opens its page and lights its row up, and enter takes the first one
     let hits = search_matches(&shell.settings_ui.search);
-    for (idx, hit) in hits.iter().enumerate() {
-        if ui.clicked(id_at("sp-hit", idx)) {
-            shell.settings_ui.category = hit.cat;
-            shell.settings_ui.phone_page = true;
-            shell.settings_ui.audio_lab_sub = hit.sub.filter(|_| hit.cat == Category::AudioLab);
-            shell.settings_ui.integrations.reset();
-            shell.settings_ui.integrations.sub = hit.sub.filter(|_| hit.cat == Category::Integrations);
-            shell.settings_ui.search.clear();
-            ui.blur();
-        }
+    let entered = ui.memory::<bool>(id("sp-enter"));
+    let first = std::mem::take(entered).then_some(0);
+    let picked = (0..hits.len()).find(|i| ui.clicked(id_at("sp-hit", *i))).or(first);
+    if let Some(hit) = picked.and_then(|i| hits.get(i)) {
+        show(shell, hit.cat, hit.sub);
+        shell.settings_ui.found = Found::new(hit);
+        shell.settings_ui.search.clear();
+        ui.blur();
     }
 }
 
-// changes apply at once and reach the disk a moment after the last one, and a reset puts every setting back first
-fn apply_changes(shell: &mut Shell, ui: &Ui, mut dirty: bool, reset: bool) {
-    if reset {
-        #[cfg(target_os = "linux")]
-        let was_top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
-        shell.settings = AppSettings::default();
-        #[cfg(target_os = "linux")]
-        if was_top_bar {
-            shell.set_top_bar_controls(false);
-        }
-        dirty = true;
-        shell.toast("All settings reset to default.".into());
+// opens a page at its start, and a phone waiting to be paired is let go when you leave that one
+fn show(shell: &mut Shell, cat: Category, sub: Option<&'static str>) {
+    if cat != Category::Devices && shell.settings_ui.devices.is_pairing() {
+        shell.backend.link_close_pairing();
     }
+    let ui = &mut shell.settings_ui;
+    ui.category = cat;
+    ui.phone_page = true;
+    ui.found = None;
+    ui.audio_lab_sub = sub.filter(|_| cat == Category::AudioLab);
+    ui.devices.reset_sub();
+    ui.integrations.reset();
+    ui.integrations.sub = sub.filter(|_| cat == Category::Integrations);
+    ui.importer.reset();
+    shell.modules.go(super::settings_modules::Page::Hub);
+    match cat {
+        Category::Storage => shell.backend.storage_stats(),
+        Category::Devices => shell.backend.link_state(),
+        _ => {}
+    }
+}
+
+// changes apply at once and reach the disk a moment after the last one
+fn apply_changes(shell: &mut Shell, ui: &Ui, dirty: bool) {
     if dirty {
         shell.apply_settings();
         shell.settings_ui.save_at = Some(ui.time() + 0.6);
@@ -258,22 +237,22 @@ fn apply_changes(shell: &mut Shell, ui: &Ui, mut dirty: bool, reset: bool) {
 
 // on a phone settings fill the screen under the tabs, the categories first and a category's page after a tap
 fn draw_phone(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32) {
-    let (mut dirty, mut reset) = (false, false);
+    let mut dirty = false;
     let top = shell.insets.top + 10.0;
     let body = if shell.settings_ui.phone_page {
         let back = back_button(ui, id("sp-phone-back"), "Settings");
-        build_right_pane(shell, ui, &mut dirty, &mut reset, (top, 18.0, 40.0, 18.0), Some(back))
+        build_right_pane(shell, ui, &mut dirty, (top, 18.0, 40.0, 18.0), Some(back))
     } else {
         build_sidebar(shell, ui, w, (top + 6.0, 18.0, 0.0, 18.0))
     };
-    apply_changes(shell, ui, dirty, reset);
+    apply_changes(shell, ui, dirty);
     let page = col().id(id("sp-card")).w_full().h_full().bg(Color::BLACK).opacity(open).offset(0.0, 24.0 * (1.0 - open)).child(body);
     ui.render(scene, text_system, page, Rect::new(0.0, 0.0, w, h));
     shell.settings_ui.phone_covers = open >= 0.999;
 }
 
 fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32, pad: (f32, f32, f32, f32)) -> El<'a> {
-    let (search_el, _, _) = text_field(
+    let (field, _, entered) = text_field(
         ui,
         id("sp-search"),
         &mut shell.settings_ui.search,
@@ -282,103 +261,118 @@ fn build_sidebar<'a>(shell: &mut Shell, ui: &mut Ui, width: f32, pad: (f32, f32,
             max_len: 48,
             icon: Some("search"),
             clearable: true,
-            height: 38.0,
-            radius: 19.0,
-            font_size: 13.0,
+            height: 48.0,
+            radius: 24.0,
+            font_size: 15.0,
             ..TextFieldOpts::default()
         },
     );
+    *ui.memory::<bool>(id("sp-enter")) = entered;
 
-    let mut list = col().scroll_y(id("sp-list-scroll")).grow(1.0).min_h(0.0).gap(4.0).pad(12.0, 14.0, 22.0, 0.0).margin(0.0, -14.0, 0.0, 0.0);
-    let query = shell.settings_ui.search.trim();
-    if !query.is_empty() {
-        let hits = search_matches(query);
-        if hits.is_empty() {
-            list = list.child(text("No settings match that.", font(13.0, *TEXT_SECONDARY)).margin(10.0, 0.0, 0.0, 10.0));
-        } else {
-            for (idx, hit) in hits.into_iter().enumerate() {
-                let me = id_at("sp-hit", idx);
-                let h = hover(ui, me);
-                list = list.child(
-                    col()
-                        .id(me)
-                        .w_full()
-                        .pad(10.0, 14.0, 10.0, 14.0)
-                        .radius(16.0)
-                        .gap(2.0)
-                        .bg(Color::WHITE.with_alpha(0.06 + 0.08 * h))
-                        .child(text(hit.title, bold(13.5, *TEXT).lines(1)))
-                        .child(text(hit.cat.label(), font(11.5, *TEXT_SECONDARY).lines(1))),
-                );
-            }
-        }
-    } else {
-        for (g_idx, (group_label, cats)) in SIDEBAR_GROUPS.iter().enumerate() {
-            list = list.child(
-                text(*group_label, bold(12.5, *TEXT_TERTIARY))
-                    .margin(if g_idx == 0 { 4.0 } else { 14.0 }, 0.0, 4.0, 12.0),
-            );
-            // signing in and picking files only work on a computer
-            for &cat in cats.iter().filter(|cat| !crate::system::MOBILE || **cat != Category::Import) {
-                let me = id_at("sp-cat", cat as usize);
-                // a phone's list only leads somewhere, so nothing in it stays lit
-                let active = !shell.phone && shell.settings_ui.category == cat;
-                let h = hover(ui, me);
-                let bg = Color::WHITE.with_alpha(if active { 0.16 } else { 0.07 * h });
-                let badge = row()
-                    .size(34.0, 34.0)
-                    .radius(17.0)
-                    .center()
-                    .no_shrink()
-                    .bg(Color::WHITE.with_alpha(if active { 0.16 } else { 0.08 }))
-                    .child(icon(cat.icon(), 16.0, Color::WHITE.with_alpha(if active { 1.0 } else { 0.82 })));
-                let item = row()
-                    .id(me)
-                    .w_full()
-                    .min_h(52.0)
-                    .px(12.0)
-                    .py(8.0)
-                    .gap(12.0)
-                    .radius(20.0)
-                    .bg(bg)
-                    .child(badge)
-                    .child(text(cat.label(), bold(14.5, Color::WHITE.with_alpha(if active { 1.0 } else { 0.88 })).lines(1)).grow(1.0).min_w(0.0))
-                    .child_if(shell.phone, || icon("chevron", 12.0, Color::WHITE.with_alpha(0.4)));
-                list = list.child(item);
-            }
-        }
-    }
-
+    let query = shell.settings_ui.search.trim().to_string();
+    let list = col().scroll_y(id("sp-list-scroll")).grow(1.0).min_h(0.0).gap(2.0).pad(14.0, 14.0, 22.0, 0.0).margin(0.0, -14.0, 0.0, 0.0);
+    let list = if query.is_empty() { list.child(you(shell, ui)).children(pages(shell, ui)) } else { list.children(settings_search::results(ui, &query)) };
     col()
         .w(width)
         .h_full()
         .no_shrink()
         .pad(pad.0, pad.1, pad.2, pad.3)
-        .child(text("Settings", bold(34.0, *TEXT).tracking(-0.03)).margin(0.0, 0.0, 16.0, 6.0))
-        .child(search_el)
+        .child(text("Settings", bold(34.0, *TEXT).tracking(-0.03)).no_shrink().margin(0.0, 0.0, 16.0, 6.0))
+        // it keeps its height, the long list under it used to squash it
+        .child(field.no_shrink())
         .child(list)
+}
+
+// you at the top, with your picture, and everyone who listens here behind it
+fn you<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
+    let me = id_at("sp-cat", Category::Profiles as usize);
+    let is_on = !shell.phone && shell.settings_ui.category == Category::Profiles;
+    let lit = picked(ui, me, is_on);
+    let name = profile_name(&shell.settings);
+    let name = if name.is_empty() { crate::i18n::tr_str("You").to_string() } else { name };
+    let face = row().size(46.0, 46.0).radius(23.0).center().no_shrink().clip().bg(Color::WHITE.with_alpha(0.14));
+    let face = match shell.profiles.avatar_tex {
+        Some(picture) => face.child(image(picture).size(46.0, 46.0)),
+        None => face.child(text_raw(name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default(), bold(19.0, *TEXT))),
+    };
+    let others = shell.profiles.registry.profiles.len();
+    let note = if others > 1 { crate::i18n::tr(format!("{others} people listen here").into()) } else { crate::i18n::tr("Name, picture and profiles".into()) };
+    row()
+        .id(me)
+        .w_full()
+        .no_shrink()
+        .align_center()
+        .px(12.0)
+        .py(11.0)
+        .gap(13.0)
+        .radius(22.0)
+        .bg(SETTINGS_CARD.lerp(Color::WHITE, (0.05 * hover(ui, me)).max(0.12 * lit)))
+        .scale(bounce(ui, me, 1.0, 0.985))
+        .child(face)
+        .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text_raw(name, bold(15.5, *TEXT).lines(1))).child(text_raw(note.into_owned(), font(12.5, *TEXT_SECONDARY).lines(1))))
+        .child(icon("chevron", 12.0, Color::WHITE.with_alpha(0.4)))
+}
+
+fn pages<'a>(shell: &Shell, ui: &mut Ui) -> Vec<El<'a>> {
+    let mut out = Vec::new();
+    for (label, cats) in SIDEBAR_GROUPS {
+        out.push(text(*label, bold(12.5, *TEXT_TERTIARY)).no_shrink().margin(16.0, 0.0, 5.0, 12.0));
+        // signing in and picking files only work on a computer
+        for &cat in cats.iter().filter(|cat| !crate::system::MOBILE || **cat != Category::Import) {
+            out.push(page_link(shell, ui, cat));
+        }
+    }
+    out
+}
+
+fn page_link<'a>(shell: &Shell, ui: &mut Ui, cat: Category) -> El<'a> {
+    let me = id_at("sp-cat", cat as usize);
+    // a phone's list only leads somewhere, so nothing in it stays lit
+    let is_on = !shell.phone && shell.settings_ui.category == cat;
+    let lit = picked(ui, me, is_on);
+    let badge = row()
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .center()
+        .no_shrink()
+        .bg(Color::WHITE.with_alpha(0.08).lerp(BADGE_BG, lit))
+        .child(icon(cat.icon(), 15.0, Color::WHITE.with_alpha(0.84).lerp(BADGE_INK, lit)));
+    row()
+        .id(me)
+        .w_full()
+        .min_h(48.0)
+        .no_shrink()
+        .align_center()
+        .px(10.0)
+        .gap(13.0)
+        .radius(18.0)
+        .bg(Color::WHITE.with_alpha((0.06 * hover(ui, me)).max(0.12 * lit)))
+        .child(badge)
+        .child(text(cat.label(), bold(14.5, Color::WHITE.with_alpha(0.86 + 0.14 * lit)).lines(1)).grow(1.0).min_w(0.0))
+        .child_if(shell.phone, || icon("chevron", 12.0, Color::WHITE.with_alpha(0.4)))
 }
 
 pub(super) fn pane_id(shell: &Shell) -> Id {
     id_at("sp-pane", shell.settings_ui.category as usize)
 }
 
-fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_defaults: &mut bool, pad: (f32, f32, f32, f32), head: Option<El<'a>>) -> El<'a> {
+fn build_right_pane<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, pad: (f32, f32, f32, f32), head: Option<El<'a>>) -> El<'a> {
     let scroll_id = pane_id(shell);
     shell.settings_ui.pane_pad = pad;
     let body = match shell.settings_ui.category {
-        Category::AudioLab => render_audio_lab(shell, ui, dirty),
-        Category::Playback => render_playback(shell, ui, dirty),
-        Category::NowPlaying => render_now_playing(shell, ui, dirty),
-        Category::Behavior => render_behavior(shell, ui, dirty),
-        Category::Appearance => render_appearance(shell, ui, dirty),
-        Category::Storage => render_storage(shell, ui),
+        Category::AudioLab => settings_sound::render(shell, ui, dirty),
+        Category::Quality => settings_quality::render(shell, ui, dirty),
+        Category::Playback => settings_sound::playback(shell, ui, dirty),
+        Category::NowPlaying => settings_player::render(shell, ui, dirty),
+        Category::Behavior => settings_app::general(shell, ui, dirty),
+        Category::Appearance => settings_look::render(shell, ui, dirty),
+        Category::Storage => settings_app::storage(shell, ui),
         Category::Devices => devices::render(shell, ui, dirty),
         Category::Integrations => settings_integrations::render(shell, ui, dirty),
         Category::Modules => super::settings_modules::render(shell, ui),
         Category::Profiles => super::profiles::settings_page(shell, ui),
-        Category::Local => render_local(shell, ui, dirty),
-        Category::Advanced => render_advanced(shell, ui, dirty, reset_defaults),
+        Category::Local => settings_local::render(shell, ui),
+        Category::Advanced => settings_app::advanced(shell, ui),
         Category::Import => render_import(shell, ui),
     };
     // while a phone is steered, these same settings win on it too, so a line up top says so
@@ -451,7 +445,6 @@ pub(crate) fn toggle_row<'a>(
     toggle_row_inner(ui, me, icon_name, title, None, on)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn toggle_row_note<'a>(
     ui: &mut Ui,
     me: Id,
@@ -480,7 +473,7 @@ fn toggle_row_inner<'a>(
             .min_w(0.0)
             .gap(2.0)
             .child(text(title_cow.clone(), bold(14.0, *TEXT)))
-            .child(text(msg, font(11.5, color).lines(2))),
+            .child(text(msg, font(12.0, color).line_height(1.3)).wrap()),
         None => col().grow(1.0).min_w(0.0).child(text(title_cow, bold(14.0, *TEXT))),
     };
     let mut r = row()
@@ -548,578 +541,8 @@ pub(super) fn slider_row<'a>(
     (block, changed)
 }
 
-// audio lab, with the hub, the equalizer, the transition between songs and audio quality
-
-fn render_audio_lab<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    if ui.clicked(id("alab-back")) {
-        shell.settings_ui.audio_lab_sub = None;
-    }
-    if ui.clicked(id("alab-open-eq")) {
-        shell.settings_ui.audio_lab_sub = Some("eq");
-    }
-    if ui.clicked(id("alab-open-quality")) {
-        shell.settings_ui.audio_lab_sub = Some("quality");
-    }
-    if ui.clicked(id("alab-open-transition")) {
-        shell.settings_ui.audio_lab_sub = Some("transition");
-    }
-
-    match shell.settings_ui.audio_lab_sub {
-        Some("eq") => render_equalizer(shell, ui, dirty),
-        Some("quality") => render_audio_quality(shell, ui, dirty),
-        Some("transition") => render_transition_page(shell, ui, dirty),
-        _ => {
-            let eq = build_eq_settings(&shell.settings);
-            let eq_on = eq.enabled;
-            let quality_label = match shell.settings.audio_quality.as_str() {
-                "high" => "High",
-                "low" => "Low",
-                _ => "Auto",
-            };
-            let t_mode = pref_str(&shell.settings, &["playback", "transition"], "gapless");
-            let t_secs = pref_f32(&shell.settings, &["playback", "crossfadeSecs"], 6.0).clamp(1.0, 12.0);
-            let t_cross = t_mode == "crossfade";
-            let t_label = if t_cross {
-                format!("Crossfade · {}s", t_secs.round() as i32)
-            } else {
-                "Gapless".to_string()
-            };
-            let t_overlap = if t_cross { 0.18 + 0.62 * (t_secs - 1.0) / 11.0 } else { 0.04 };
-
-            let trans_preview = transition_picture::picture(ui, id("alab-trans-pic"), t_overlap, t_cross).w(78.0).h(34.0).no_shrink();
-            let eq_card = lab_hub_card(ui, id("alab-open-eq"), "volume", "Equalizer", if eq_on { "Active" } else { "Off" }, eq_on, Some(paint(move |p: &mut Painter<'_>, r: Rect| draw_eq_curve(p, r, &eq, false)).w(78.0).h(34.0).no_shrink()));
-            let q_card = lab_hub_card(ui, id("alab-open-quality"), "sparkles", "Audio Quality", quality_label, false, None);
-            let trans_card = lab_hub_card(ui, id("alab-open-transition"), "shuffle", "Transition", t_label, t_cross, Some(trans_preview));
-
-            col().w_full().gap(12.0).child(page_title("Audio Lab")).child(eq_card).child(q_card).child(trans_card)
-        }
-    }
-}
-
-fn lab_hub_card<'a>(
-    ui: &mut Ui,
-    card_id: Id,
-    badge_icon: &'static str,
-    title: &'static str,
-    subtitle: impl Into<std::borrow::Cow<'a, str>>,
-    active_dot: bool,
-    preview: Option<El<'a>>,
-) -> El<'a> {
-    let h = hover(ui, card_id);
-    row()
-        .id(card_id)
-        .w_full()
-        .pad(16.0, 18.0, 16.0, 18.0)
-        .gap(14.0)
-        .radius(26.0)
-        .bg(SETTINGS_CARD.lerp(Color::WHITE, 0.04 * h))
-        .child(light_badge(badge_icon))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    row()
-                        .gap(7.0)
-                        .align_center()
-                        .child(text(title, bold(15.5, *TEXT)))
-                        .child_if(active_dot, || div().size(7.0, 7.0).radius(3.5).bg(GREEN)),
-                )
-                .child(text(subtitle.into(), font(12.5, *TEXT_SECONDARY))),
-        )
-        .child_opt(preview)
-        .child(icon("chevron", 15.0, *TEXT_SECONDARY))
-}
-
-fn render_transition_page<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let body = transition_section(shell, ui, dirty);
-    col().w_full().child(back_button(ui, id("alab-back"), "Audio Lab")).child(page_title("Transition")).child(body)
-}
-
-fn render_equalizer<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let enabled = pref_bool(&shell.settings, &["audioLab", "eq", "enabled"], false);
-    let auto_preamp = pref_bool(&shell.settings, &["audioLab", "eq", "autoPreamp"], true);
-    let preamp = pref_f32(&shell.settings, &["audioLab", "eq", "preamp"], 0.0);
-    let preset_id = pref_str(&shell.settings, &["audioLab", "eq", "presetId"], "flat").to_string();
-    let mut gains = eq_gains(&shell.settings);
-
-    let (master_row, flip_master) = toggle_row(ui, id("eq-master"), Some("volume"), "Enable equalizer (alpha)", enabled);
-    if flip_master {
-        set_pref(&mut shell.settings, &["audioLab", "eq", "enabled"], json!(!enabled));
-        *dirty = true;
-    }
-
-    // preset chips
-    let mut presets_row = row().w_full().wrap().gap(7.0).margin(10.0, 0.0, 12.0, 0.0);
-    for (idx, preset) in EQ_PRESETS.iter().enumerate() {
-        let me = id_at("eq-preset", idx);
-        if ui.clicked(me) {
-            gains = preset.gains;
-            set_eq_gains(&mut shell.settings, gains, preset.id);
-            set_pref(&mut shell.settings, &["audioLab", "eq", "enabled"], json!(true));
-            *dirty = true;
-        }
-        let active = preset_id == preset.id;
-        let h = hover(ui, me);
-        presets_row = presets_row.child(
-            row()
-                .id(me)
-                .px(13.0)
-                .py(7.0)
-                .radius(999.0)
-                .bg(if active { Color::WHITE } else { Color::WHITE.with_alpha(0.09 + 0.07 * h) })
-                .child(text(preset.name, bold(12.5, if active { Color::BLACK } else { *TEXT }))),
-        );
-    }
-
-    let eq_preview = build_eq_settings(&shell.settings);
-    let graph = div()
-        .w_full()
-        .h(132.0)
-        .radius(22.0)
-        .bg(Color::hex(0x111113))
-        .p(12.0)
-        .child(paint(move |p: &mut Painter<'_>, r: Rect| draw_eq_curve(p, r, &eq_preview, true)).w_full().h_full());
-
-    // 6 band sliders
-    let mut bands_card = card_group();
-    for i in 0..6 {
-        let me = id_at("eq-band", i);
-        let (sl, changed) = slider(ui, me, gains[i], -12.0, 12.0, 0.5);
-        if let Some(v) = changed {
-            gains[i] = v;
-            set_eq_gains(&mut shell.settings, gains, "custom");
-            *dirty = true;
-        }
-        let db_str = format!("{:+.1} dB", gains[i]);
-        bands_card = bands_card.child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(5.0)
-                .gap(12.0)
-                .align_center()
-                .child(text(format!("{} Hz", EQ_LABELS[i]), bold(12.5, *TEXT_SECONDARY)).w(54.0).no_shrink())
-                .child(div().grow(1.0).min_w(0.0).child(sl))
-                .child(text(db_str, bold(12.0, *TEXT)).w(56.0).no_shrink()),
-        );
-    }
-
-    let (auto_row, flip_auto) = toggle_row(ui, id("eq-auto-pre"), None, "Auto-preamp", auto_preamp);
-    if flip_auto {
-        set_pref(&mut shell.settings, &["audioLab", "eq", "autoPreamp"], json!(!auto_preamp));
-        *dirty = true;
-    }
-    let (pre_row, pre_changed) = slider_row(
-        ui,
-        id("eq-preamp"),
-        "Preamp",
-        format!("{:+.1} dB", preamp),
-        preamp,
-        -12.0,
-        12.0,
-        0.5,
-    );
-    if let Some(v) = pre_changed {
-        set_pref(&mut shell.settings, &["audioLab", "eq", "preamp"], json!(v));
-        *dirty = true;
-    }
-    if ui.clicked(id("eq-reset")) {
-        set_eq_gains(&mut shell.settings, [0.0; 6], "flat");
-        set_pref(&mut shell.settings, &["audioLab", "eq", "preamp"], json!(0.0));
-        *dirty = true;
-    }
-
-    col()
-        .w_full()
-        .child(back_button(ui, id("alab-back"), "Audio Lab"))
-        .child(page_title("Equalizer"))
-        .child(card_group().child(master_row))
-        .child(presets_row)
-        .child(graph.margin(0.0, 0.0, 12.0, 0.0))
-        .child(bands_card)
-        .child(section_title("Headroom"))
-        .child(card_group().child(auto_row).child(row_divider()).child(pre_row))
-        .child(row().margin(12.0, 0.0, 0.0, 0.0).child(action_pill(ui, id("eq-reset"), "Reset to Flat", false, false)))
-}
-
-fn eq_freq_u(freq: f32) -> f32 {
-    ((freq / 20.0).ln() / (1000.0f32).ln()).clamp(0.0, 1.0)
-}
-
-fn draw_eq_curve(p: &mut Painter<'_>, r: Rect, eq: &crate::audio::eq::EqSettings, detailed: bool) {
-    let mid_y = r.y + r.h * 0.5;
-    if detailed {
-        for frac in [0.25, 0.75] {
-            p.scene.fill(Rect::new(r.x, r.y + r.h * frac, r.w, 1.0), 0.0, Color::WHITE.with_alpha(0.045));
-        }
-        // log-spaced vertical gridlines aligning near the 6 EQ center frequencies
-        for freq in EQ_FREQS {
-            let gx = r.x + eq_freq_u(freq) * r.w;
-            p.scene.fill(Rect::new(gx, r.y, 1.0, r.h), 0.0, Color::WHITE.with_alpha(0.045));
-        }
-    }
-    p.scene.fill(Rect::new(r.x, mid_y, r.w, 1.0), 0.0, Color::WHITE.with_alpha(if detailed { 0.14 } else { 0.11 }));
-
-    let samples = if detailed { 220 } else { 64 };
-    let color = if eq.enabled { Color::WHITE } else { Color::WHITE.with_alpha(0.38) };
-    let flat_eq = crate::audio::eq::EqSettings { preamp_db: 0.0, ..eq.clone() };
-    let y_at_u = |u: f32| -> (f32, f32) {
-        let freq = 20.0 * (1000.0f32).powf(u);
-        let db = if eq.enabled { curve_db(&flat_eq, freq, 48_000.0).clamp(-13.0, 13.0) } else { 0.0 };
-        let x = r.x + u * r.w;
-        let y = mid_y - (db / 14.0) * (r.h * 0.44);
-        (x, y)
-    };
-
-    let pts: Vec<(f32, f32)> = (0..samples).map(|i| y_at_u(i as f32 / (samples - 1) as f32)).collect();
-
-    // soft layered fill under boosted/cut curve regions
-    if detailed {
-        let col_w = (r.w / (samples - 1) as f32) + 0.6;
-        for &(x, y) in &pts {
-            let dist = (y - mid_y).abs();
-            if dist > 0.6 {
-                p.scene.fill(Rect::new(x - col_w * 0.5, y.min(mid_y), col_w, dist), 0.0, color.with_alpha(0.08));
-            }
-        }
-    }
-
-    // continuous anti-aliased curve pass using feathered overlapping discs interpolated along steep slopes
-    let stroke_r = if detailed { 1.45 } else { 1.05 };
-    let feather = if detailed { 0.55 } else { 0.45 };
-    let draw_ribbon = |scene: &mut crate::gfx::Scene, radius: f32, blur: f32, col: Color| {
-        for pair in pts.windows(2) {
-            let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
-            let dist = ((x1 - x0).hypot(y1 - y0)).max(0.01);
-            let sub_steps = ((dist / 1.1).ceil() as usize).clamp(1, 8);
-            for s in 0..sub_steps {
-                let t = s as f32 / sub_steps as f32;
-                let cx = x0 + (x1 - x0) * t;
-                let cy = y0 + (y1 - y0) * t;
-                scene.soft(Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0), radius, blur, col);
-            }
-        }
-        if let Some(&(lx, ly)) = pts.last() {
-            scene.soft(Rect::new(lx - radius, ly - radius, radius * 2.0, radius * 2.0), radius, blur, col);
-        }
-    };
-
-    if detailed && eq.enabled {
-        draw_ribbon(p.scene, stroke_r * 2.4, 3.2, Color::WHITE.with_alpha(0.11));
-    }
-    draw_ribbon(p.scene, stroke_r, feather, color);
-
-    // crisp frequency band handle dots along the curve in the editor view
-    if detailed {
-        for freq in EQ_FREQS {
-            let (nx, ny) = y_at_u(eq_freq_u(freq));
-            if eq.enabled {
-                p.scene.fill(Rect::new(nx - 5.5, ny - 5.5, 11.0, 11.0), 5.5, Color::WHITE.with_alpha(0.16));
-                p.scene.fill(Rect::new(nx - 3.2, ny - 3.2, 6.4, 6.4), 3.2, Color::WHITE);
-            } else {
-                p.scene.fill(Rect::new(nx - 2.4, ny - 2.4, 4.8, 4.8), 2.4, Color::WHITE.with_alpha(0.32));
-            }
-        }
-    }
-}
-
-fn render_audio_quality<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let opts = [("auto", "Auto"), ("high", "High"), ("low", "Low")];
-    let mut group = card_group();
-    for (idx, (val, title)) in opts.iter().enumerate() {
-        let me = id_at("aq-opt", idx);
-        if ui.clicked(me) {
-            shell.settings.audio_quality = (*val).to_string();
-            shell.settings.high_quality_audio = *val != "low";
-            *dirty = true;
-        }
-        let active = shell.settings.audio_quality == *val;
-        let h = hover(ui, me);
-        if idx > 0 {
-            group = group.child(row_divider());
-        }
-        group = group.child(
-            row()
-                .id(me)
-                .w_full()
-                .min_h(52.0)
-                .px(16.0)
-                .py(12.0)
-                .gap(12.0)
-                .radius(20.0)
-                .bg(Color::WHITE.with_alpha(if active { 0.08 } else { 0.04 * h }))
-                .child(text(*title, bold(14.0, *TEXT)).grow(1.0).min_w(0.0))
-                .child(
-                    div()
-                        .size(18.0, 18.0)
-                        .radius(9.0)
-                        .center()
-                        .bg(Color::WHITE.with_alpha(if active { 1.0 } else { 0.14 }))
-                        .child_if(active, || icon("check", 11.0, Color::BLACK)),
-                ),
-        );
-    }
-    col().w_full().child(back_button(ui, id("alab-back"), "Audio Lab")).child(page_title("Audio Quality")).child(group)
-}
-
-// playback
-
-fn render_playback<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let pause_mute = pref_bool(&shell.settings, &["playback", "pauseOnMute"], false);
-    let remember = pref_bool(&shell.settings, &["playback", "rememberState"], true);
-    let keep_shuffle = pref_bool(&shell.settings, &["playback", "persistentShuffle"], false);
-    let skip_silence = pref_bool(&shell.settings, &["playback", "skipSilence"], false);
-    let no_auto_skip = pref_bool(&shell.settings, &["playback", "disableAutoSkip"], false);
-    let timeout = pref_f32(&shell.settings, &["playback", "skipTimeoutSecs"], 12.0);
-
-    let (r_norm, f_norm) = toggle_row(ui, id("pb-norm"), Some("volume"), "Even out songs", shell.settings.normalize_volume);
-    let (r_mute, f_mute) = toggle_row(ui, id("pb-mute"), Some("mute"), "Pause when muted", pause_mute);
-    let (r_rem, f_rem) = toggle_row(ui, id("pb-rem"), Some("clock"), "Save last state", remember);
-    let (r_shuf, f_shuf) = toggle_row(ui, id("pb-shuf"), Some("shuffle"), "Keep shuffle on", keep_shuffle);
-    let (r_sil, f_sil) = toggle_row(ui, id("pb-sil"), Some("next"), "Skip silence", skip_silence);
-    let (r_fail, f_fail) = toggle_row(ui, id("pb-fail"), Some("pause"), "Don't skip on failure", no_auto_skip);
-    let (r_to, to_changed) = slider_row(ui, id("pb-timeout"), "Skip timeout", format!("{}s", timeout as i32), timeout, 5.0, 30.0, 1.0);
-    let autoplay = autoplay_enabled(&shell.settings);
-    let (r_auto, f_auto) = toggle_row(ui, id("pb-autoplay"), Some("radio"), "Autoplay", autoplay);
-    if f_auto {
-        set_pref(&mut shell.settings, &["playback", "autoplay"], json!(!autoplay));
-        *dirty = true;
-    }
-    let transition = transition_section(shell, ui, dirty);
-
-    if f_norm {
-        shell.settings.normalize_volume = !shell.settings.normalize_volume;
-        *dirty = true;
-    }
-    if f_mute {
-        set_pref(&mut shell.settings, &["playback", "pauseOnMute"], json!(!pause_mute));
-        *dirty = true;
-    }
-    if f_rem {
-        set_pref(&mut shell.settings, &["playback", "rememberState"], json!(!remember));
-        *dirty = true;
-    }
-    if f_shuf {
-        set_pref(&mut shell.settings, &["playback", "persistentShuffle"], json!(!keep_shuffle));
-        *dirty = true;
-    }
-    if f_sil {
-        set_pref(&mut shell.settings, &["playback", "skipSilence"], json!(!skip_silence));
-        *dirty = true;
-    }
-    if f_fail {
-        set_pref(&mut shell.settings, &["playback", "disableAutoSkip"], json!(!no_auto_skip));
-        *dirty = true;
-    }
-    if let Some(v) = to_changed {
-        set_pref(&mut shell.settings, &["playback", "skipTimeoutSecs"], json!(v));
-        *dirty = true;
-    }
-
-    col()
-        .w_full()
-        .child(page_title("Playback"))
-        .child(card_group().child(r_auto).child(row_divider()).child(r_norm).child(row_divider()).child(r_mute).child(row_divider()).child(r_rem).child(row_divider()).child(r_shuf))
-        .child(section_title("Transition"))
-        .child(transition)
-        .child(section_title("Skipping & Recovery"))
-        .child(card_group().child(r_sil).child(row_divider()).child(r_fail).child(row_divider()).child(r_to))
-}
-
-// gapless or crossfade, each a card with the phone's picture of how the songs meet, and the fade's length under it
-fn transition_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let mode = pref_str(&shell.settings, &["playback", "transition"], "gapless").to_string();
-    let secs = pref_f32(&shell.settings, &["playback", "crossfadeSecs"], 6.0).clamp(1.0, 12.0);
-    let modes = [("gapless", "Gapless", 0.04), ("crossfade", "Crossfade", 0.18 + 0.62 * (secs - 1.0) / 11.0)];
-    let mut cards = row().w_full().gap(10.0);
-    for (i, (key, label, overlap)) in modes.iter().enumerate() {
-        let me = id_at("pb-transition", i);
-        if ui.clicked(me) && mode != *key {
-            set_pref(&mut shell.settings, &["playback", "transition"], json!(key));
-            *dirty = true;
-        }
-        let picked = mode == *key;
-        let picture = transition_picture::picture(ui, me, *overlap, picked && *key == "crossfade").w_full().h(64.0);
-        cards = cards.child(choice_card(ui, me, label, picked, picture));
-    }
-    let mut block = col().w_full().gap(10.0).child(cards);
-    if mode == "crossfade" {
-        let (r_len, len_changed) = slider_row(ui, id("pb-xfade"), "Length", format!("{}s", secs.round() as i32), secs, 1.0, 12.0, 1.0);
-        if let Some(v) = len_changed {
-            set_pref(&mut shell.settings, &["playback", "crossfadeSecs"], json!(v));
-            *dirty = true;
-        }
-        block = block.child(card_group().child(r_len));
-    }
-    block
-}
-
-// now playing
-
-fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let size = (shell.settings.lyrics_size as f32).clamp(0.8, 1.35);
-    let high_bloom = high_bloom_enabled(&shell.settings);
-    let romanize = romanize_enabled(&shell.settings);
-    // the switch shows what was picked, and data saver can still keep covers still without flipping it
-    let anim_covers = pref_bool(&shell.settings, &["nowPlaying", "animatedCovers"], true);
-
-    let (r_size, size_changed) = slider_row(
-        ui,
-        id("np-ly-size"),
-        "Lyrics text size",
-        format!("{}%", (size * 100.0).round() as i32),
-        size,
-        0.8,
-        1.35,
-        0.05,
-    );
-    let offset_s = (shell.settings.lyrics_offset_ms as f32 / 1000.0).clamp(-5.0, 5.0);
-    let offset_label = if shell.settings.lyrics_offset_ms == 0 {
-        "0.00s".to_string()
-    } else {
-        format!("{:+.2}s", offset_s)
-    };
-    let (r_offset, offset_changed) = slider_row(ui, id("np-ly-offset"), "Lyrics timing offset", offset_label, offset_s, -5.0, 5.0, 0.05);
-    let (r_rom, f_rom) = toggle_row(ui, id("np-ly-rom"), Some("lyrics"), "Romanise lyrics", romanize);
-    let hangul = super::settings_prefs::hangul_readings(&shell.settings);
-    let (r_hangul, f_hangul) = toggle_row(ui, id("np-ly-hangul"), Some("lyrics"), "Readings in Hangul (Japanese, Chinese)", hangul);
-    let (r_blur, f_blur) = toggle_row(ui, id("np-ly-blur"), Some("expand"), "Distance blur", shell.settings.lyrics_blur);
-    let (r_bloom, f_bloom) = toggle_row(ui, id("np-ly-bloom"), Some("sparkles"), "High quality bloom", high_bloom);
-    let (r_cov, f_cov) = toggle_row(ui, id("np-anim-cov"), Some("album"), "Animated covers", anim_covers);
-    let hq_cov = pref_bool(&shell.settings, &["nowPlaying", "canvasBestQuality"], true);
-    let (r_hq, f_hq) = toggle_row(ui, id("np-anim-hq"), Some("expand"), "High quality animated covers", hq_cov);
-    let yt_vid = pref_bool(&shell.settings, &["nowPlaying", "ytVideoBackground"], false);
-    let (r_yt, f_yt) = toggle_row(ui, id("np-yt-vid"), Some("play"), "YouTube video background", yt_vid);
-    let canvas_bg = canvas_background_enabled(&shell.settings);
-    let (r_cbg, f_cbg) = toggle_row(ui, id("np-canvas-bg"), Some("sparkles"), "Show it behind the player too", canvas_bg);
-    let style = player_style_section(shell, ui, dirty);
-    if f_cbg {
-        set_pref(&mut shell.settings, &["nowPlaying", "canvasBackground"], json!(!canvas_bg));
-        *dirty = true;
-    }
-    if let Some(v) = size_changed {
-        shell.settings.lyrics_size = v as f64;
-        *dirty = true;
-    }
-    if let Some(v) = offset_changed {
-        shell.settings.lyrics_offset_ms = (v * 1000.0).round() as i32;
-        *dirty = true;
-    }
-    if f_rom {
-        set_pref(&mut shell.settings, &["nowPlaying", "romanizeLyrics"], json!(!romanize));
-        *dirty = true;
-    }
-    // the readings are worked out as lyrics load, so the song playing now loads its lyrics again to show the change at once
-    if f_hangul {
-        set_pref(&mut shell.settings, &["nowPlaying", "hangulReadings"], json!(!hangul));
-        super::romanize::HANGUL.store(!hangul, std::sync::atomic::Ordering::Relaxed);
-        if let (Some(song), super::LyricsState::Found(_)) = (shell.current.clone(), &shell.lyrics) {
-            let pick = shell.lyrics_source.map_or(crate::backend::LyricsPick::Usual, crate::backend::LyricsPick::Provider);
-            shell.backend.lyrics(song, pick);
-        }
-        *dirty = true;
-    }
-    if f_blur {
-        shell.settings.lyrics_blur = !shell.settings.lyrics_blur;
-        *dirty = true;
-    }
-    if f_bloom {
-        set_pref(&mut shell.settings, &["nowPlaying", "lyricsHighBloom"], json!(!high_bloom));
-        shell.settings.lyrics_glow = !high_bloom;
-        *dirty = true;
-    }
-    if f_cov {
-        set_pref(&mut shell.settings, &["nowPlaying", "animatedCovers"], json!(!anim_covers));
-        *dirty = true;
-    }
-    if f_hq {
-        set_pref(&mut shell.settings, &["nowPlaying", "canvasBestQuality"], json!(!hq_cov));
-        *dirty = true;
-    }
-    if f_yt {
-        set_pref(&mut shell.settings, &["nowPlaying", "ytVideoBackground"], json!(!yt_vid));
-        *dirty = true;
-    }
-    if (f_cov || f_hq) && animated_covers_enabled(&shell.settings) {
-        let hq = canvas_high_quality(&shell.settings);
-        if let Some(song) = shell.current.clone() {
-            shell.backend.canvas(song, hq);
-        }
-        if let Some((aid, url)) = shell.artist.as_ref().and_then(|a| Some((a.id.clone(), a.video()?.to_string()))) {
-            shell.backend.artist_clip(&aid, &url, hq);
-        }
-        if let Some(page) = shell.route.as_ref() {
-            if let Some(Ok(col_data)) = &page.loaded {
-                let key = format!("{:?}", page.opened.id);
-                let is_album = matches!(page.opened.id, crate::backend::CollectionId::Album(_));
-                shell.backend.collection_canvas(key, col_data.title.clone(), col_data.subtitle.clone(), is_album, col_data.songs.first().cloned(), hq);
-            }
-        }
-    }
-    if (f_yt || f_hq) && yt_video_enabled(&shell.settings) {
-        if let Some(song) = shell.current.clone() {
-            shell.backend.video_stream(song, canvas_high_quality(&shell.settings));
-        }
-    }
-
-    col()
-        .w_full()
-        .child(page_title("Now playing"))
-        .child(section_title("Player style"))
-        .child(style)
-        .child(section_title("Lyrics"))
-        .child(
-            card_group()
-                .child(r_size)
-                .child(row_divider())
-                .child(r_offset)
-                .child(row_divider())
-                .child(r_rom)
-                .child_if(romanize, row_divider)
-                .child_if(romanize, || r_hangul)
-                .child(row_divider())
-                .child(r_blur)
-                .child(row_divider())
-                .child(r_bloom),
-        )
-        .child(section_title("Artwork"))
-        .child(
-            card_group()
-                .child(r_cov)
-                .child_if(anim_covers, row_divider)
-                .child_if(anim_covers, || r_hq)
-                .child(row_divider())
-                .child(r_yt)
-                .child_if(anim_covers || yt_vid, row_divider)
-                .child_if(anim_covers || yt_vid, || r_cbg),
-        )
-}
-
-// edge to edge or square, each card a tiny full player drawn with the playing song's cover
-fn player_style_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let square = square_player(&shell.settings);
-    let url = shell.current.as_ref().map(|s| s.thumbnail.clone()).unwrap_or_default();
-    let cover = shell.images.get(&shell.backend, &url, 96.0, 96.0, 2.0);
-    let styles = [("edge", "Edge to edge", false), ("square", "Square", true)];
-    let mut cards = row().w_full().gap(10.0);
-    for (i, (key, label, is_square)) in styles.into_iter().enumerate() {
-        let me = id_at("np-style", i);
-        if ui.clicked(me) && square != is_square {
-            set_pref(&mut shell.settings, &["nowPlaying", "squarePlayer"], json!(is_square));
-            set_pref(&mut shell.settings, &["nowPlaying", "playerStyle"], json!(key));
-            *dirty = true;
-        }
-        let picked = square == is_square;
-        let picture = paint(move |p: &mut Painter<'_>, r: Rect| style_picture(p, r, is_square, cover)).w_full().h(84.0);
-        cards = cards.child(choice_card(ui, me, label, picked, picture));
-    }
-    cards
-}
-
 // one of a few looks to pick from, lighter while it's the picked one
-fn choice_card<'a>(ui: &mut Ui, me: Id, label: &'static str, picked: bool, picture: El<'a>) -> El<'a> {
+pub(super) fn choice_card<'a>(ui: &mut Ui, me: Id, label: &'static str, picked: bool, picture: El<'a>) -> El<'a> {
     let lit = ui.flag(crate::ui::sub(me, 3), picked, 0.3);
     let glow = (0.05 * hover(ui, me)).max(0.13 * lit);
     col()
@@ -1132,514 +555,6 @@ fn choice_card<'a>(ui: &mut Ui, me: Id, label: &'static str, picked: bool, pictu
         .bg(SETTINGS_CARD.lerp(Color::WHITE, glow))
         .child(picture)
         .child(row().justify_between().align_center().child(text(label, bold(14.0, *TEXT))).child_if(picked, || icon("check", 15.0, *TEXT)))
-}
-
-// the cover on the left either filling its half and fading into the wash or as a small rounded square, and lyric lines on the right
-fn style_picture(p: &mut Painter<'_>, r: Rect, square: bool, cover: Option<ImageId>) {
-    let wash = Color::hex(0x161616);
-    let empty = Color::hex(0x3a3a3a);
-    p.scene.fill(r, 12.0, wash);
-    let half = r.w * 0.5;
-    if square {
-        let side = (half * 0.6).min(r.h * 0.6);
-        let card = Rect::new(r.x + (half - side) * 0.5, r.y + (r.h - side) * 0.5 - 6.0, side, side);
-        match cover {
-            Some(c) => p.scene.image(c, card, 4.0, 1.0),
-            None => p.scene.fill(card, 4.0, empty),
-        }
-        p.scene.fill(Rect::new(card.x, card.bottom() + 6.0, side, 2.0), 1.0, Color::WHITE.with_alpha(0.35));
-        p.scene.fill(Rect::new(card.x + side * 0.2, card.bottom() + 11.0, side * 0.6, 3.0), 1.5, Color::WHITE.with_alpha(0.6));
-    } else {
-        let left = Rect::new(r.x, r.y, half, r.h);
-        // the middle of the square cover, cropped to the half it fills
-        let a = left.w / left.h.max(1.0);
-        let uv = if a >= 1.0 { [0.0, 0.5 - 0.5 / a, 1.0, 0.5 + 0.5 / a] } else { [0.5 - 0.5 * a, 0.0, 0.5 + 0.5 * a, 1.0] };
-        match cover {
-            Some(c) => p.scene.image_uv(c, left, uv, 12.0, 1.0),
-            None => p.scene.fill(left, 12.0, empty),
-        }
-        let from = left.x + half * 0.5;
-        p.scene.fill(Rect::new(from, r.y, left.right() - from + 1.0, r.h), 0.0, Fill::Linear { from: (from, 0.0), to: (left.right(), 0.0), start: Color::TRANSPARENT, end: wash });
-        p.scene.fill(Rect::new(left.x + 10.0, r.bottom() - 14.0, half * 0.4, 3.0), 1.5, Color::WHITE.with_alpha(0.6));
-    }
-    // the square look's lyrics fade away down the side, the edge to edge ones rest at one strength
-    let alphas = if square { [0.95, 0.45, 0.24, 0.1] } else { [0.95, 0.5, 0.36, 0.36] };
-    let widths = [0.8, 0.95, 0.7, 0.85];
-    let x = r.x + half + 12.0;
-    for (k, alpha) in alphas.into_iter().enumerate() {
-        let w = (r.right() - x - 12.0).max(0.0) * widths[k];
-        p.scene.fill(Rect::new(x, r.y + r.h * 0.24 + k as f32 * 13.0, w, 5.0), 2.5, Color::WHITE.with_alpha(alpha));
-    }
-}
-
-// app behaviour
-
-fn render_behavior<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let data_saver = pref_bool(&shell.settings, &["behavior", "dataSaver"], false);
-    let bg_restrict = background_restriction_enabled(&shell.settings);
-
-    let (r_data, f_data) = toggle_row(ui, id("bh-saver"), Some("download"), "Data saver", data_saver);
-    let (r_bg, f_bg) = toggle_row(ui, id("bh-bg-restrict"), Some("clock"), "Background restriction", bg_restrict);
-    let (r_exp, f_exp) = toggle_row(ui, id("bh-exp"), Some("close"), "Hide explicit songs on Home", shell.settings.hide_explicit);
-
-    if f_data {
-        set_pref(&mut shell.settings, &["behavior", "dataSaver"], json!(!data_saver));
-        *dirty = true;
-    }
-    if f_bg {
-        set_pref(&mut shell.settings, &["behavior", "backgroundRestriction"], json!(!bg_restrict));
-        *dirty = true;
-    }
-    if f_exp {
-        shell.settings.hide_explicit = !shell.settings.hide_explicit;
-        *dirty = true;
-    }
-
-    // Data saver, Background restriction, Hide explicit, then 8px spacer, then Language
-    let spacer = div().h(8.0);
-    let group = card_group()
-        .child(r_data)
-        .child(row_divider())
-        .child(r_bg)
-        .child(row_divider())
-        .child(r_exp)
-        .child(spacer)
-        .child(language_row(shell, ui, dirty));
-    #[cfg(any(target_os = "linux", windows))]
-    let group = tray_rows(shell, ui, dirty, group);
-
-    col()
-        .w_full()
-        .child(page_title("App behaviour"))
-        .child(group)
-}
-
-// keep playing in the tray, and the gnome top bar buttons when gnome is the desktop
-#[cfg(any(target_os = "linux", windows))]
-fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>) -> El<'a> {
-    let close_to_tray = crate::shell::settings_prefs::close_to_tray_enabled(&shell.settings);
-    let (r_tray, f_tray) = toggle_row(ui, id("bh-tray"), Some("winMin"), "Keep playing in tray when closed", close_to_tray);
-    if f_tray {
-        set_pref(&mut shell.settings, &["behavior", "closeToTray"], json!(!close_to_tray));
-        *dirty = true;
-    }
-    let group = group.child(row_divider()).child(r_tray);
-    #[cfg(windows)]
-    {
-        return group;
-    }
-    #[cfg(target_os = "linux")]
-    {
-    if !crate::gnome_panel::is_gnome_session() {
-        return group;
-    }
-    let top_bar = crate::shell::settings_prefs::top_bar_controls_enabled(&shell.settings);
-    let note = if top_bar && shell.top_bar_extension_active() {
-        ("Active in your GNOME top bar", GREEN)
-    } else if top_bar {
-        ("Installed. Log out and back in once so GNOME can load it.", Color::hex(0xfbbf24))
-    } else {
-        ("Shows Mochy, Previous, Play/Pause and Next in the top bar", *TEXT_SECONDARY)
-    };
-    let (r_bar, f_bar) = toggle_row_note(ui, id("bh-topbar"), Some("play"), "Show playback buttons in top bar (GNOME)", note, top_bar);
-    if f_bar {
-        let next = !top_bar;
-        set_pref(&mut shell.settings, &["behavior", "topBarControls"], json!(next));
-        shell.set_top_bar_controls(next);
-        *dirty = true;
-    }
-    group.child(row_divider()).child(r_bar)
-    }
-}
-
-// customisation
-
-fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let cover_r = pref_f32(&shell.settings, &["appearance", "coverRadius"], 14.0).clamp(0.0, 24.0);
-    let blur = blur_enabled(&shell.settings);
-    let el_blur = element_blur_enabled(&shell.settings);
-    let anim = animations_enabled(&shell.settings);
-    let amb = shell.settings.animated_backgrounds;
-
-    let (r_blur, f_blur) = toggle_row(ui, id("ap-blur"), Some("expand"), "Blur", blur);
-    let (r_anim, f_anim) = toggle_row(ui, id("ap-anim"), Some("play"), "Animations", anim);
-    let (r_amb, f_amb) = toggle_row(ui, id("ap-amb"), Some("sparkles"), "Ambient backdrop", amb);
-
-    let (r_rad, rad_changed) = slider_row(ui, id("ap-rad"), "Cover rounding", format!("{} px", cover_r.round() as i32), cover_r, 0.0, 24.0, 2.0);
-    let r_bq = blur_quality_row(shell, ui, dirty);
-    let (r_eb, f_eb) = toggle_row(ui, id("ap-eb"), Some("lyrics"), "Soft blur on lyrics & sections", el_blur);
-    let (r_hero, f_hero) = toggle_row(ui, id("ap-hero"), Some("home"), "Auto-advance Home hero", shell.settings.hero_auto_turn);
-
-    if let Some(v) = rad_changed {
-        set_pref(&mut shell.settings, &["appearance", "coverRadius"], json!(v));
-        *dirty = true;
-    }
-    if f_hero {
-        shell.settings.hero_auto_turn = !shell.settings.hero_auto_turn;
-        *dirty = true;
-    }
-    if f_amb {
-        shell.settings.animated_backgrounds = !shell.settings.animated_backgrounds;
-        *dirty = true;
-    }
-    if f_blur {
-        set_pref(&mut shell.settings, &["appearance", "blur"], json!(!blur));
-        *dirty = true;
-    }
-    if f_eb {
-        set_pref(&mut shell.settings, &["appearance", "elementBlur"], json!(!el_blur));
-        *dirty = true;
-    }
-    if f_anim {
-        set_pref(&mut shell.settings, &["appearance", "animations"], json!(!anim));
-        *dirty = true;
-    }
-
-    col()
-        .w_full()
-        .child(page_title("Customisation"))
-        .child(card_group().child(r_rad).child(row_divider()).child(r_hero).child(row_divider()).child(r_amb))
-        .child(section_title("Effects & Motion"))
-        .child(card_group().child(r_blur).child(row_divider()).child(r_bq).child(row_divider()).child(r_eb).child(row_divider()).child(r_anim))
-}
-
-// the app's language: the computer's own, or english, korean, spanish, french, portuguese whatever the computer uses
-fn language_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let opts = [
-        ("system", "System"),
-        ("en", "English"),
-        ("ko", "한국어"),
-        ("es", "Español"),
-        ("fr", "Français"),
-        ("pt-BR", "Português (BR)"),
-    ];
-    let current = super::settings_prefs::language(&shell.settings).to_string();
-
-    // horizontally scrollable row of language pills with visible scrollbar
-    let mut strip = row()
-        .id(id("bh-lang-strip"))
-        .gap(8.0)
-        .scroll_x(id("bh-lang-strip"))
-        .no_shrink();
-
-    for (idx, (value, label)) in opts.into_iter().enumerate() {
-        let me = id_at("bh-lang", idx);
-        let on = value == current;
-        if ui.clicked(me) && !on {
-            set_pref(&mut shell.settings, &["behavior", "language"], json!(value));
-            crate::i18n::set_choice(value);
-            // korean lyrics drop their romanised line in korean, so the song playing now loads its lyrics again
-            if let (Some(song), super::LyricsState::Found(_)) = (shell.current.clone(), &shell.lyrics) {
-                let pick = shell.lyrics_source.map_or(crate::backend::LyricsPick::Usual, crate::backend::LyricsPick::Provider);
-                shell.backend.lyrics(song, pick);
-            }
-            *dirty = true;
-        }
-        strip = strip.child(action_pill(ui, me, label, false, on));
-    }
-
-    // horizontal scrollbar track at bottom (visual indicator)
-    let scrollbar_track = div()
-        .id(id("bh-lang-scrollbar-track"))
-        .absolute(Some(0.0), None, Some(0.0), None)
-        .h(3.0)
-        .radius(1.5)
-        .bg(Color::WHITE.with_alpha(0.12));
-
-    // scrollbar thumb indicator (visual only - shows scrollable area)
-    let scrollbar_thumb = div()
-        .id(id("bh-lang-scrollbar-thumb"))
-        .absolute(Some(0.0), None, Some(0.0), None)
-        .h(3.0)
-        .radius(1.5)
-        .bg(Color::WHITE.with_alpha(0.4))
-        .w_pct(0.25);  // thumb covers ~25% indicating scrollable content
-
-    let scrollbar = div()
-        .id(id("bh-lang-scrollbar"))
-        .absolute(Some(0.0), None, Some(0.0), None)
-        .h(3.0)
-        .child(scrollbar_track)
-        .child(scrollbar_thumb);
-
-    let copy = text("Language", bold(14.0, *TEXT)).wrap();
-    let pills_container = div().w_full().h(48.0).clip().child(strip).child(scrollbar);
-
-    col().w_full().px(14.0).py(10.0).gap(6.0).child(copy).child(pills_container)
-}
-
-// three pills for how sharp blurs are, with a line under saying what the picked one costs
-fn blur_quality_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let opts = [(BlurQuality::UltraLow, "ultraLow", "Ultra low"), (BlurQuality::Low, "low", "Low"), (BlurQuality::High, "high", "High")];
-    let current = blur_quality(&shell.settings);
-    let mut pills = row().gap(6.0);
-    for (idx, (quality, value, label)) in opts.into_iter().enumerate() {
-        let me = id_at("ap-bq", idx);
-        if ui.clicked(me) && quality != current {
-            set_pref(&mut shell.settings, &["appearance", "blurQuality"], json!(value));
-            *dirty = true;
-        }
-        pills = pills.child(action_pill(ui, me, label, false, quality == current));
-    }
-    let note = match current {
-        BlurQuality::UltraLow => "Lightest, for older computers",
-        BlurQuality::Low => "Balanced look and speed",
-        BlurQuality::High => "Smoothest, uses more of the GPU",
-    };
-    let copy = col().grow(1.0).min_w(0.0).gap(3.0).child(text("Blur quality", bold(14.0, *TEXT))).child(text(note, font(12.5, *TEXT_SECONDARY)));
-    row().w_full().min_h(52.0).px(14.0).py(10.0).gap(13.0).child(light_badge("sparkles")).child(copy).child(pills)
-}
-
-// storage
-
-fn render_storage<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
-    if ui.clicked(id("st-clear")) {
-        shell.backend.clear_cache();
-    }
-    if ui.clicked(id("st-export")) {
-        shell.backend.export_user_data();
-    }
-    if ui.clicked(id("st-import")) {
-        shell.backend.import_user_data();
-    }
-    let st = shell.storage;
-    let stat_box = |label: &'static str, value: String| {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .p(16.0)
-            .radius(22.0)
-            .bg(*SETTINGS_CARD)
-            .gap(4.0)
-            .child(text(label, font(12.0, *TEXT_SECONDARY)))
-            .child(text(value, bold(20.0, *TEXT)))
-    };
-
-    let stats_row = row()
-        .w_full()
-        .gap(10.0)
-        .child(stat_box("Library DB", format_bytes(st.library_bytes)))
-        .child(stat_box("Local Audio", format_bytes(st.local_bytes)))
-        .child(stat_box("Playlist Covers", format_bytes(st.covers_bytes)));
-
-    col()
-        .w_full()
-        .child(page_title("Storage"))
-        .child(stats_row)
-        .child(section_title("Maintenance & Backups"))
-        .child(
-            card_group().pad(14.0, 14.0, 14.0, 14.0).gap(10.0).child(
-                row()
-                    .w_full()
-                    .wrap()
-                    .gap(10.0)
-                    .child(action_pill(ui, id("st-clear"), "Clear Cache", false, false))
-                    .child(action_pill(ui, id("st-export"), "Export Backup (.json)", false, false))
-                    .child(action_pill(ui, id("st-import"), "Import Backup (.json)", false, false)),
-            ),
-        )
-}
-
-// local music
-
-fn render_local<'a>(shell: &mut Shell, ui: &mut Ui, _dirty: &mut bool) -> El<'a> {
-    if ui.clicked(id("loc-add")) {
-        shell.backend.pick_music_folder();
-    }
-    if ui.clicked(id("loc-files")) {
-        shell.backend.pick_local_files();
-    }
-    if ui.clicked(id("loc-scan-os")) {
-        shell.backend.scan_os_local();
-    }
-    if ui.clicked(id("loc-rescan")) {
-        shell.backend.rescan_local();
-    }
-    let mut remove_folder = None;
-    for (idx, folder) in shell.settings.shared_folders.iter().enumerate() {
-        if ui.clicked(id_at("loc-rm", idx)) {
-            remove_folder = Some(folder.clone());
-        }
-    }
-    if let Some(folder) = remove_folder {
-        shell.backend.remove_local_folder(folder);
-    }
-    let mut remove_file = None;
-    for (idx, file) in shell.settings.local_files.iter().enumerate() {
-        if ui.clicked(id_at("loc-file-rm", idx)) {
-            remove_file = Some(file.clone());
-        }
-    }
-    if let Some(file) = remove_file {
-        shell.backend.remove_local_file(file);
-    }
-
-    let mut list = card_group();
-    if shell.settings.shared_folders.is_empty() {
-        list = list.child(text("No folders added — songs are played straight from disk without copying", font(13.0, *TEXT_SECONDARY)).p(14.0));
-    } else {
-        for (idx, folder) in shell.settings.shared_folders.iter().enumerate() {
-            if idx > 0 {
-                list = list.child(row_divider());
-            }
-            list = list.child(
-                row()
-                    .w_full()
-                    .px(14.0)
-                    .py(10.0)
-                    .gap(10.0)
-                    .child(light_badge("folder"))
-                    .child(text(folder.clone(), font(13.0, *TEXT).lines(1)).grow(1.0).min_w(0.0))
-                    .child(action_pill(ui, id_at("loc-rm", idx), "Remove", true, false)),
-            );
-        }
-    }
-
-    let mut out = col()
-        .w_full()
-        .child(page_title("Local music"))
-        .child(
-            row()
-                .w_full()
-                .wrap()
-                .gap(10.0)
-                .margin(0.0, 0.0, 14.0, 0.0)
-                .child(action_pill(ui, id("loc-add"), "Add folder", false, true))
-                .child(action_pill(ui, id("loc-files"), "Import songs", false, false))
-                .child(action_pill(ui, id("loc-scan-os"), "Scan whole OS", false, false))
-                .child(action_pill(ui, id("loc-rescan"), "Rescan now", false, false)),
-        )
-        .child(section_title("Watched folders"))
-        .child(list);
-
-    if !shell.settings.local_files.is_empty() {
-        let mut files = card_group();
-        for (idx, file) in shell.settings.local_files.iter().enumerate() {
-            if idx > 0 {
-                files = files.child(row_divider());
-            }
-            let name = std::path::Path::new(file)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(file.as_str())
-                .to_string();
-            files = files.child(
-                row()
-                    .w_full()
-                    .px(14.0)
-                    .py(10.0)
-                    .gap(10.0)
-                    .child(light_badge("music"))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(name, font(13.0, *TEXT).lines(1)))
-                            .child(text(file.clone(), font(11.0, *TEXT_SECONDARY).lines(1))),
-                    )
-                    .child(action_pill(ui, id_at("loc-file-rm", idx), "Remove", true, false)),
-            );
-        }
-        out = out.child(section_title("Imported files")).child(files);
-    }
-    out
-}
-
-// advanced
-
-fn render_advanced<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, reset_defaults: &mut bool) -> El<'a> {
-    let providers = shell.settings.provider_metas();
-
-    // handle provider reorder / enable clicks
-    for (idx, p) in providers.iter().enumerate() {
-        if ui.clicked(id_at("prov-up", idx)) && idx > 0 {
-            let mut order: Vec<String> = providers.iter().map(|m| m.id.clone()).collect();
-            order.swap(idx, idx - 1);
-            shell.settings.lyrics_provider_order = order;
-            *dirty = true;
-        }
-        if ui.clicked(id_at("prov-dn", idx)) && idx + 1 < providers.len() {
-            let mut order: Vec<String> = providers.iter().map(|m| m.id.clone()).collect();
-            order.swap(idx, idx + 1);
-            shell.settings.lyrics_provider_order = order;
-            *dirty = true;
-        }
-        if ui.clicked(id_at("prov-tog", idx)) {
-            if p.enabled {
-                if !shell.settings.lyrics_providers_disabled.contains(&p.id) {
-                    shell.settings.lyrics_providers_disabled.push(p.id.clone());
-                }
-            } else {
-                shell.settings.lyrics_providers_disabled.retain(|x| x != &p.id);
-            }
-            *dirty = true;
-        }
-    }
-
-    let providers = shell.settings.provider_metas();
-    let mut prov_group = card_group();
-    for (idx, p) in providers.iter().enumerate() {
-        if idx > 0 {
-            prov_group = prov_group.child(row_divider());
-        }
-        let btn = |ui: &mut Ui, me: Id, sym: &'static str, disabled: bool| {
-            let h = if disabled { 0.0 } else { hover(ui, me) };
-            row()
-                .id(me)
-                .size(28.0, 28.0)
-                .radius(8.0)
-                .center()
-                .bg(Color::WHITE.with_alpha(if disabled { 0.03 } else { 0.08 + 0.08 * h }))
-                .child(text(sym, bold(13.0, Color::WHITE.with_alpha(if disabled { 0.25 } else { 0.9 }))))
-        };
-        let info = col().grow(1.0).min_w(0.0).child(text(format!("{}. {}", idx + 1, p.display_name), bold(13.5, *TEXT)));
-        let tog_id = id_at("prov-tog", idx);
-        prov_group = prov_group.child(
-            row()
-                .w_full()
-                .px(14.0)
-                .py(9.0)
-                .gap(8.0)
-                .child(info)
-                .child(btn(ui, id_at("prov-up", idx), "↑", idx == 0))
-                .child(btn(ui, id_at("prov-dn", idx), "↓", idx + 1 >= providers.len()))
-                .child(div().id(tog_id).child(toggle_switch(ui, tog_id, p.enabled))),
-        );
-    }
-
-    // the phone's override lyrics sorting, off lets the source with the most features win and on lets this order decide
-    let order_first = pref_bool(&shell.settings, &["nowPlaying", "lyricsOrderOverride"], false);
-    let (r_order, f_order) = toggle_row(ui, id("adv-lyrics-order"), Some("list"), "Use my source order", order_first);
-    if f_order {
-        set_pref(&mut shell.settings, &["nowPlaying", "lyricsOrderOverride"], json!(!order_first));
-        *dirty = true;
-    }
-    let show_toast = pref_bool(&shell.settings, &["advanced", "showStreamSourceToast"], false);
-    let (r_toast, f_toast) = toggle_row(ui, id("adv-toast"), None, "Show where songs play from", show_toast);
-    if f_toast {
-        set_pref(&mut shell.settings, &["advanced", "showStreamSourceToast"], json!(!show_toast));
-        *dirty = true;
-    }
-    if ui.clicked(id("adv-reset")) {
-        *reset_defaults = true;
-    }
-    let updates = super::update::section(shell, ui, dirty);
-
-    col()
-        .w_full()
-        .child(page_title("Advanced"))
-        .child(section_title("Lyrics sources"))
-        .child(card_group().child(r_order))
-        .child_if(order_first, || prov_group.margin(10.0, 0.0, 0.0, 0.0))
-        .child(section_title("Diagnostics"))
-        .child(
-            card_group()
-                .child(r_toast)
-                .child(row_divider())
-                .child(row().p(12.0).child(action_pill(ui, id("adv-reset"), "Reset all Settings to Default", true, false))),
-        )
-        .child(updates)
 }
 
 // import and sync, the same pages setup shows

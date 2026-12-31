@@ -12,6 +12,8 @@ mod install;
 mod install_page;
 mod intro;
 mod motion;
+mod management;
+pub(crate) use management::remove_installed;
 mod panel;
 mod phone;
 mod profile_page;
@@ -61,6 +63,9 @@ fn is_setup_file() -> bool {
 
 // where this start of setup begins, read from what it was started with
 pub(crate) fn start_from(args: &[String]) -> Start {
+    if args.iter().any(|s| s == "--onboarding") {
+        return Start::Onboarding;
+    }
     let at = args.iter().find_map(|a| a.strip_prefix(INSTALLED_FLAG)).and_then(|at| at.split_once(','));
     match at.and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) {
         Some(at) => Start::Installed { at },

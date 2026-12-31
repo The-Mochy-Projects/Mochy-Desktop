@@ -412,6 +412,12 @@ pub struct LibrarySnapshot {
     pub device_playlists: Vec<PlaylistSummary>,
     #[serde(default)]
     pub lyrics_offsets: HashMap<String, i32>,
+    // how often each song has been played, for sorting by it
+    #[serde(default)]
+    pub plays: HashMap<String, u32>,
+    // every minute listened so far, across all songs
+    #[serde(default)]
+    pub listened_minutes: i64,
 }
 
 pub struct Library {
@@ -1395,17 +1401,22 @@ impl Library {
         let mut total_plays = 0usize;
         // what was really heard where some device said, the song's length where nobody did
         let mut total_ms = 0i64;
+        let mut ever_ms = 0i64;
         for ev in &store.events {
+            let heard = if ev.play_time > 0 {
+                ev.play_time
+            } else {
+                store.songs.get(&ev.song_id).and_then(|s| s.item.duration).unwrap_or(200).max(0) * 1000
+            };
+            ever_ms += heard;
             if ev.played_at >= start_of_month {
                 *month_counts.entry(ev.song_id.clone()).or_insert(0) += 1;
                 total_plays += 1;
-                total_ms += if ev.play_time > 0 {
-                    ev.play_time
-                } else {
-                    store.songs.get(&ev.song_id).and_then(|s| s.item.duration).unwrap_or(200).max(0) * 1000
-                };
+                total_ms += heard;
             }
         }
+        // old plays are let go of after a while, but the songs still know how long this computer played them
+        let ever_ms = ever_ms.max(store.songs.values().map(|s| s.listened_ms).sum());
 
         let mut top_songs: Vec<TopSongEntry> = month_counts
             .iter()
@@ -1460,6 +1471,8 @@ impl Library {
             recap,
             device_playlists,
             lyrics_offsets: store.lyrics_offsets.clone(),
+            plays: store.songs.values().filter(|s| s.play_count > 0).map(|s| (s.id.clone(), s.play_count as u32)).collect(),
+            listened_minutes: ever_ms / 60_000,
         }
     }
 

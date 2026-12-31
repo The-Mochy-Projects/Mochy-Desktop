@@ -31,6 +31,17 @@ pub fn normalize_cover_style(raw: &str) -> Option<&'static str> {
     }
 }
 
+// a cover drawn here as the phone's nearest one, since it only knows four styles and picks the colour itself
+fn phone_cover_style(cover: &str) -> Option<&'static str> {
+    let style = cover.split(':').next().unwrap_or_default();
+    match style {
+        "au" | "sn" | "br" => Some("bd"),
+        "rg" | "dt" | "vl" => Some("bl"),
+        "hl" | "lt" => Some("gt"),
+        _ => normalize_cover_style(style),
+    }
+}
+
 fn playlist_cover_from_raw(raw: Option<String>, device_id: &str, pid: &str) -> Option<String> {
     let s = raw?.trim().to_string();
     if s.is_empty() {
@@ -324,7 +335,7 @@ pub fn changes_body(entries: &[JournalEntry], songs: &[(SongItem, Option<i64>)],
                 obj["description"] = json!(desc);
             }
             if let Some(cover) = &p.cover {
-                if let Some(style) = normalize_cover_style(cover) {
+                if let Some(style) = phone_cover_style(cover) {
                     obj["cover"] = json!(style);
                     obj["coverStyle"] = json!(style);
                 } else if let Some(uri) = cover_as_data_uri(cover) {

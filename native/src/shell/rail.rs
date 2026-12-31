@@ -55,6 +55,13 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     // a look can hide its floating rail by fading it out, and then there's nothing to draw or to click
     let shown = !style.hidden() && (docked || (style.num(Num::Opacity, 1.0) > 0.001 && places.rail.w > 1.0));
     if shown {
+        if pieces(style, RAIL_PIECES).split_whitespace().any(|s| s == "playlists") {
+            let mut lane = places.rail;
+            if !docked {
+                lane.w -= style.num(Num::PadRight, 0.0);
+            }
+            ui.scroll_region(id("rail-scroll"), lane);
+        }
         let rail = build(shell, ui, scene.scale(), style, places.rail);
         ui.render(scene, text_system, rail, places.rail);
     }
@@ -81,30 +88,46 @@ fn build<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, style: &Style, rect: Re
     for (at, group) in content.split('/').enumerate() {
         if at > 0 {
             let line = ui.style(Some(style), "rail-line", None, States::NONE);
-            rail = rail.child(div().no_shrink().styled(&line));
+            let mut divider = div().no_shrink().styled(&line);
+            if rect.h < 620.0 {
+                divider = divider.margin(4.0, line.num(Num::MarginRight, 0.0), 4.0, line.num(Num::MarginLeft, 0.0));
+            }
+            rail = rail.child(divider);
         }
-        rail = rail.child(self::group(shell, ui, scale, style, group));
+        rail = rail.child(self::group(shell, ui, scale, style, group, rect));
     }
     rail
 }
 
 // the pieces between two lines, and the one with the playlists scrolls and takes the room that's left
-fn group<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, rail: &Style, names: &str) -> El<'a> {
+fn group<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, rail: &Style, names: &str, rect: Rect) -> El<'a> {
     let long = names.split_whitespace().any(|name| name == "playlists");
     if names.split_whitespace().any(|name| name == "mark") {
         let style = ui.style(Some(rail), "rail-corner", None, States::NONE);
         return corner_pieces(shell, ui, &style, names);
     }
     let style = ui.style(Some(rail), if long { "rail-list" } else { "rail-nav" }, None, States::NONE);
-    let mut group = col().w_full().no_shrink().styled(&style);
+    let mut group = col().w_full().styled(&style);
+    let compact = rect.h < 620.0;
     if long {
-        group = group.scroll_y(id("rail-scroll")).no_scrollbar().grow(1.0).min_h(0.0);
+        // Use a zero flex basis. The number of playlists must never move the footer.
+        group = group.scroll_y(id("rail-scroll")).h(0.0).grow(1.0).min_h(0.0);
+        if rect.w - rail.num(Num::PadLeft, 0.0) - rail.num(Num::PadRight, 0.0) < 66.0 {
+            group = group.no_scrollbar();
+        }
+    } else {
+        group = group.no_shrink();
+        if compact {
+            group = group.gap(2.0);
+        }
     }
     for name in names.split_whitespace() {
         if name == "playlists" {
-            group = group.children(playlists(shell, ui, scale, &style));
+            group = group.children(playlists(shell, ui, scale, &style, rect.h));
         } else {
-            group = group.child_opt(piece(shell, ui, &style, name));
+            if let Some(item) = piece(shell, ui, &style, name) {
+                group = group.child(if compact && !long { item.max_h(34.0) } else { item });
+            }
         }
     }
     group
@@ -167,14 +190,33 @@ fn profile<'a>(shell: &Shell, ui: &mut Ui, inside: &Style) -> El<'a> {
 }
 
 // liked songs, your playlists with the device playlists you put among them, then a new one
-fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style) -> Vec<El<'a>> {
-    let mut rows = vec![liked(ui, inside)];
+fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style, height: f32) -> Vec<El<'a>> {
+    let scroll = id("rail-scroll");
+    let offset = ui.scroll_offset(scroll);
+    let viewport = ui.rect(scroll).map_or(height, |r| r.h);
+    let gap = inside.num(Num::Gap, 0.0);
+    let top = inside.num(Num::PadTop, 0.0);
+    let tile = ui.styled(Some(inside), "rail-item", "playlist", None, States::NONE);
+    let stride = (tile.num(Num::Height, 34.0) + gap).max(1.0);
+    let fade = |index: usize| {
+        let y = top + index as f32 * stride - offset;
+        let h = (stride - gap).max(1.0);
+        ((y + h).min(viewport) - y.max(0.0)).clamp(0.0, h) / h
+    };
+    let mut rows = vec![liked(ui, inside).opacity(fade(0))];
+    // Keep the layout extent but don't allocate widgets or request artwork for distant rows.
+    let (total, entries) = rail_playlists(shell, offset, viewport, stride);
+    let first = entries.start;
+    let last = entries.end;
+    let spacer = |n: usize| div().h((n as f32 * stride - gap).max(0.0)).no_shrink();
+    if first > 0 { rows.push(spacer(first)); }
     let showing = shell.route.as_ref().and_then(|r| match &r.opened.id {
         CollectionId::Playlist(id) => Some(id.clone()),
         _ => None,
     });
     let mut to_open = None;
-    for (i, entry) in rail_playlists(shell).into_iter().enumerate() {
+    for i in entries {
+        let Some(entry) = rail_playlist(shell, i) else { continue };
         let me = id_at("rail-playlist", i);
         if ui.clicked(me) {
             to_open = Some(Opened { id: CollectionId::Playlist(entry.id.clone()), title: entry.name.clone(), cover: entry.art.clone() });
@@ -193,9 +235,10 @@ fn playlists<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, inside: &Style) -> 
                 row_box(&cover).child(text(letter, cover.text()))
             }
         };
-        rows.push(labelled(ui, &row, me, face.no_shrink(), entry.name));
+        rows.push(labelled(ui, &row, me, face.no_shrink(), entry.name).opacity(fade(i + 1)));
     }
-    rows.push(new_playlist(ui, inside));
+    if last < total { rows.push(spacer(total - last)); }
+    rows.push(new_playlist(ui, inside).opacity(fade(total + 1)));
     if let Some(opened) = to_open {
         shell.open(opened, None);
     }
@@ -272,15 +315,32 @@ struct RailPlaylist {
     art: Option<String>,
 }
 
-fn rail_playlists(shell: &Shell) -> Vec<RailPlaylist> {
-    let Some(snap) = shell.library.snapshot() else { return Vec::new() };
-    let mine = snap.playlists.iter();
-    let kept = snap.device_playlists.iter().filter(|p| p.in_my_playlists);
-    mine.chain(kept)
-        .map(|p| {
-            // a picked picture is a path on disk or a link when it was imported, and a drawn style has none so the songs' covers stand in
-            let picked = p.cover.as_deref().filter(|c| std::path::Path::new(c).is_absolute() || c.starts_with("https://")).map(str::to_string);
-            RailPlaylist { id: p.id.clone(), name: p.name.clone(), art: picked.or_else(|| p.covers.first().cloned()) }
-        })
-        .collect()
+fn visible_range(total: usize, offset: f32, viewport: f32, stride: f32) -> std::ops::Range<usize> {
+    let first = ((offset / stride) as usize).saturating_sub(3).min(total);
+    let end = (((offset + viewport) / stride).ceil() as usize + 2).min(total);
+    first..end
+}
+
+fn rail_playlists(shell: &Shell, offset: f32, viewport: f32, stride: f32) -> (usize, std::ops::Range<usize>) {
+    let total = shell.library.snapshot().map_or(0, |s| s.playlists.len() + s.device_playlists.iter().filter(|p| p.in_my_playlists).count());
+    (total, visible_range(total, offset, viewport, stride))
+}
+
+fn rail_playlist(shell: &Shell, i: usize) -> Option<RailPlaylist> {
+    let snap = shell.library.snapshot()?;
+    let p = snap.playlists.get(i).or_else(|| snap.device_playlists.iter().filter(|p| p.in_my_playlists).nth(i - snap.playlists.len()))?;
+    let picked = p.cover.as_deref().filter(|c| std::path::Path::new(c).is_absolute() || c.starts_with("https://"));
+    Some(RailPlaylist { id: p.id.clone(), name: p.name.clone(), art: picked.map(str::to_string).or_else(|| p.covers.first().cloned()) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_playlists_render_only_near_the_viewport() {
+        assert_eq!(visible_range(0, 0.0, 200.0, 46.0), 0..0);
+        assert_eq!(visible_range(10000, 4600.0, 230.0, 46.0), 97..107);
+        assert_eq!(visible_range(10, 460.0, 200.0, 46.0), 7..10);
+    }
 }

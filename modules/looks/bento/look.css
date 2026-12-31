@@ -190,7 +190,7 @@ collection-text { font-size: 13px; color: var(--text-secondary) }
 collection-cover { width: 172px; border-radius: 12px; border: 1px solid var(--border) }
 track-head { font-size: 11.5px; color: var(--text-tertiary); border: 0px solid transparent }
 
-hero.artist { height: clamp(240px, 34vh, 310px) }
+hero.artist { height: clamp(276px, 40vh, 340px) }
 collection-cover.artist { width: 88px; margin: 0px 0px 8px 0px; border: 1.5px solid var(--border) }
 collection-title.artist { font-size: 36px; letter-spacing: -0.035 }
 collection-text.artist { font-size: 13.5px; font-weight: normal; color: var(--text-secondary) }
@@ -217,7 +217,7 @@ button.primary.big { padding: 0px 16px; background: var(--accent); color: var(--
 field, field.big { height: 42px; padding: 0px 14px; border-radius: 21px; background: var(--surface); font-size: 13.5px }
 
 tile { border-radius: 14px; background: var(--surface); border: 1px solid var(--border) }
-tile.artist { height: 136px; padding: 18px; gap: 8px; margin: 0px 16px 0px 0px }
+tile.artist { padding: 18px; gap: 8px }
 tile.artist:hover { background: var(--surface-hover) }
 tile.mood { height: 84px; border-radius: 14px; background: var(--surface); content: covers }
 tile-title { font-size: 15px }
