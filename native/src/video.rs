@@ -1401,6 +1401,8 @@ impl Drop for YoutubeVideoPlayer {
     }
 }
 
+// plays the stream, and when decoding it can't keep up with the audio moves on to the next lower
+// resolution the video has, picking up at the same point in the song
 #[allow(clippy::too_many_arguments)]
 fn run_yt_video(
     stream: VideoStreamInfo,
@@ -1416,25 +1418,55 @@ fn run_yt_video(
     backdrop: &LiveBackdrop,
     wake: &Wake,
 ) {
-    let (Some(init_r), Some(idx_r)) = (stream.init_range, stream.index_range) else { return };
+    let mut lower = stream.lower.clone().into_iter();
+    let mut current = VideoStreamInfo { lower: Vec::new(), ..stream };
+    loop {
+        let has_lower = lower.len() > 0;
+        let too_slow = play_yt_stream(current, has_lower, width, height, stop, visible, hibernate_now, paused, clock_ms, frames, edges, backdrop, wake);
+        match lower.next() {
+            Some(next) if too_slow && !stop.load(Ordering::Relaxed) => current = next,
+            _ => return,
+        }
+    }
+}
+
+// plays one youtube stream, returning true when it stopped because decoding fell behind and
+// has_lower says there is a lower resolution to move on to
+#[allow(clippy::too_many_arguments)]
+fn play_yt_stream(
+    stream: VideoStreamInfo,
+    has_lower: bool,
+    width: u32,
+    height: u32,
+    stop: &AtomicBool,
+    visible: &AtomicBool,
+    hibernate_now: &AtomicBool,
+    paused: &AtomicBool,
+    clock_ms: &AtomicU64,
+    frames: &Mutex<FrameSlot>,
+    edges: &Mutex<Option<VideoEdgeColors>>,
+    backdrop: &LiveBackdrop,
+    wake: &Wake,
+) -> bool {
+    let (Some(init_r), Some(idx_r)) = (stream.init_range, stream.index_range) else { return false };
     // one worker thread runs the segment downloads, so the next segment arrives while this thread decodes
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() else { return };
-    let Some(http) = yt_http_client() else { return };
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() else { return false };
+    let Some(http) = yt_http_client() else { return false };
     let stream = Arc::new(stream);
 
     // the header and the segment index sit next to each other at the start of the file, so one
     // download fetches both instead of waiting on two in a row
     let (init_bytes, idx_bytes) = if idx_r.0 == init_r.1 + 1 {
-        let Some(head) = rt.block_on(fetch_yt_head(http, &stream, init_r.0, idx_r.1)) else { return };
+        let Some(head) = rt.block_on(fetch_yt_head(http, &stream, init_r.0, idx_r.1)) else { return false };
         let split = ((init_r.1 - init_r.0 + 1) as usize).min(head.len());
         (head[..split].to_vec(), head[split..].to_vec())
     } else {
-        let Some(init_bytes) = rt.block_on(fetch_yt_head(http, &stream, init_r.0, init_r.1)) else { return };
-        let Some(idx_bytes) = rt.block_on(fetch_yt_head(http, &stream, idx_r.0, idx_r.1)) else { return };
+        let Some(init_bytes) = rt.block_on(fetch_yt_head(http, &stream, init_r.0, init_r.1)) else { return false };
+        let Some(idx_bytes) = rt.block_on(fetch_yt_head(http, &stream, idx_r.0, idx_r.1)) else { return false };
         (init_bytes, idx_bytes)
     };
-    let Some(init) = parse_moov_init(&init_bytes) else { return };
-    let Some(segments) = parse_sidx(&idx_bytes, idx_r.1) else { return };
+    let Some(init) = parse_moov_init(&init_bytes) else { return false };
+    let Some(segments) = parse_sidx(&idx_bytes, idx_r.1) else { return false };
     let frame_bytes = (width * height * 4) as usize;
     let mut decoder: Option<H264Decoder> = None;
     let mut pending: VecDeque<Frame> = VecDeque::new();
@@ -1449,6 +1481,7 @@ fn run_yt_video(
     let mut ahead = SegmentPrefetch::default();
     let mut seen = SegmentCache::default();
     let mut warmed = false;
+    let mut budget = DecodeBudget::default();
 
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
@@ -1491,7 +1524,7 @@ fn run_yt_video(
                 None => decoder = H264Decoder::open(&init.avcc),
             }
             if decoder.is_none() {
-                return;
+                return false;
             }
         }
         // a segment played before comes back at once, so seeking back is instant
@@ -1533,6 +1566,8 @@ fn run_yt_video(
         let fallback_dt = (seg.dur_secs / samples.len() as f64).clamp(0.015, 0.1);
         let mut pts = seg.pts_secs;
         let mut seeked_away = false;
+        let mut busy = Duration::ZERO;
+        let mut decoded_secs = 0.0;
         let places = shown_places(&samples);
         if let Some(dec) = decoder.as_mut() {
             dec.begin_run();
@@ -1540,7 +1575,7 @@ fn run_yt_video(
 
         for (s, place) in samples.into_iter().zip(places) {
             if stop.load(Ordering::Relaxed) {
-                return;
+                return false;
             }
             while !visible.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let since = *hidden_since.get_or_insert_with(Instant::now);
@@ -1575,6 +1610,7 @@ fn run_yt_video(
                 fallback_dt
             };
             let end = s.offset.saturating_add(s.size);
+            let work = Instant::now();
             if let Some(dec) = decoder.as_mut() {
                 match frag_bytes.get(s.offset..end) {
                     Some(sample) if !dec.decode(sample, place, &mut pending) => {
@@ -1587,14 +1623,17 @@ fn run_yt_video(
                     None => dec.skip(place, &mut pending),
                 }
             }
+            busy += work.elapsed();
             while let Some(frame) = pending.pop_front() {
                 let live_secs = clock_ms.load(Ordering::Relaxed) as f64 / 1000.0;
                 if (live_secs - pts).abs() > 2.5 {
                     seeked_away = true;
                     break;
                 }
+                decoded_secs += dt;
                 // skip color conversion while fast forwarding through a segment after a seek
                 if pts + 0.12 >= live_secs {
+                    let work = Instant::now();
                     if buf.len() != frame_bytes {
                         buf.resize(frame_bytes, 0);
                     }
@@ -1614,6 +1653,7 @@ fn run_yt_video(
                     if let Ok(mut slot) = frames.lock() {
                         slot.publish(&mut buf);
                     }
+                    busy += work.elapsed();
                     wake();
                 }
                 while !stop.load(Ordering::Relaxed) && visible.load(Ordering::Relaxed) {
@@ -1638,6 +1678,9 @@ fn run_yt_video(
                 break;
             }
         }
+        if !seeked_away && budget.record(busy.as_secs_f64(), decoded_secs) && has_lower {
+            return true;
+        }
         // once the video reaches its last segment, drop the decoder and wait until the song loops or seeks
         if !seeked_away && seg_idx + 1 >= segments.len() {
             decoder = None;
@@ -1652,6 +1695,7 @@ fn run_yt_video(
             }
         }
     }
+    false
 }
 
 // how many segments past the one being decoded are downloaded ahead of time, so a slow
@@ -1770,6 +1814,33 @@ fn segments_to_prefetch(queued: &[usize], current: usize, depth: usize, sizes: &
     out
 }
 
+// share of the video's own time the decoder may spend decoding and converting before it counts as falling behind
+const DECODE_BUDGET_SHARE: f64 = 0.85;
+// how many segments in a row must go over the share before the video drops to a lower resolution
+const DECODE_BUDGET_STRIKES: u32 = 2;
+
+// watches how long each segment takes to decode against how much video it holds
+#[derive(Default)]
+struct DecodeBudget {
+    strikes: u32,
+}
+
+impl DecodeBudget {
+    // records one segment's decode time and the video seconds it held, and says whether decoding
+    // has fallen behind for long enough to move to a lower resolution
+    fn record(&mut self, busy_secs: f64, video_secs: f64) -> bool {
+        if video_secs < 1.0 {
+            return false;
+        }
+        if busy_secs > video_secs * DECODE_BUDGET_SHARE {
+            self.strikes += 1;
+        } else {
+            self.strikes = 0;
+        }
+        self.strikes >= DECODE_BUDGET_STRIKES
+    }
+}
+
 fn find_segment(segments: &[SidxSegment], secs: f64) -> usize {
     segments
         .iter()
@@ -1820,6 +1891,18 @@ mod tests {
         assert_eq!(segments_to_prefetch(&[5], 4, 3, &sizes, u64::MAX), vec![6, 7]);
         assert_eq!(segments_to_prefetch(&[], 8, 3, &sizes, u64::MAX), vec![9]);
         assert_eq!(segments_to_prefetch(&[], 9, 3, &sizes, u64::MAX), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn drops_resolution_only_after_two_slow_segments_in_a_row() {
+        let mut budget = DecodeBudget::default();
+        assert!(!budget.record(4.8, 5.0));
+        assert!(!budget.record(2.0, 5.0));
+        assert!(!budget.record(4.8, 5.0));
+        assert!(budget.record(4.6, 5.0));
+        let mut short = DecodeBudget::default();
+        assert!(!short.record(0.9, 0.5));
+        assert!(!short.record(0.9, 0.5));
     }
 
     #[test]
