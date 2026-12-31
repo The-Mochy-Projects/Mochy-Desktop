@@ -1285,7 +1285,9 @@ pub struct YoutubeVideoPlayer {
 
 impl YoutubeVideoPlayer {
     pub fn start(song_id: String, stream: VideoStreamInfo, high_quality: bool, wake: Wake) -> Self {
-        let side = if high_quality { crate::canvas::FRAME_SIZE_HQ } else { crate::canvas::FRAME_SIZE_LQ };
+        // the picture is cropped to a square as tall as the stream, so a 1080p video keeps its detail on
+        // a large or retina window
+        let side = if high_quality { VIDEO_SIDE_HQ } else { crate::canvas::FRAME_SIZE_LQ };
         let stop = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(false));
         let hibernate_now = Arc::new(AtomicBool::new(false));
@@ -1813,6 +1815,9 @@ fn segments_to_prefetch(queued: &[usize], current: usize, depth: usize, sizes: &
     }
     out
 }
+
+// the side of the square a music video is shown in at high quality
+const VIDEO_SIDE_HQ: u32 = 1080;
 
 // share of the video's own time the decoder may spend decoding and converting before it counts as falling behind
 const DECODE_BUDGET_SHARE: f64 = 0.85;

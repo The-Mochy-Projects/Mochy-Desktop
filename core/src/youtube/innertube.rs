@@ -1388,7 +1388,7 @@ impl InnerTube {
 
     // resolves an adaptive h.264 mp4 video stream for pure rust playback in the player cover
     pub async fn video_stream(&self, video_id: &str, high_quality: bool) -> Result<VideoStreamInfo, String> {
-        let max_height = if high_quality { 720 } else { 480 };
+        let max_height = if high_quality { 1080 } else { 480 };
         self.playable_link(video_id, |response, client| {
             let picked = self.pick_video_stream(response, client, video_id, max_height)?;
             let link = Link { url: picked.url.clone(), headers: picked.headers.clone(), size: picked.content_length };
