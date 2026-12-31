@@ -205,6 +205,12 @@ impl<'a> El<'a> {
         self
     }
 
+    // how readily this gives up width next to its siblings when a row runs short, 1 by default
+    pub fn shrink(mut self, s: f32) -> Self {
+        self.style.flex_shrink = s;
+        self
+    }
+
     pub fn p(self, all: f32) -> Self {
         self.pad(all, all, all, all)
     }
@@ -789,6 +795,20 @@ mod tests {
         assert_eq!(viewport.size.height, 150.0);
         assert!(viewport.scroll_height() > 45000.0);
         assert_eq!(tree.layout(children[2]).unwrap().location.y, 450.0);
+    }
+
+    #[test]
+    fn a_quick_to_shrink_sibling_gives_way_first() {
+        // a 300 wide title and a 400 wide album line in a 500 wide row: the album line takes the whole cut
+        let (tree, root) = lay_out(row().child(div().size(300.0, 20.0).min_w(0.0)).child(div().size(400.0, 20.0).min_w(0.0).shrink(1000.0)), 500.0, 20.0);
+        let kids = tree.children(root).unwrap();
+        let (title, from) = (tree.layout(kids[0]).unwrap().size.width, tree.layout(kids[1]).unwrap().size.width);
+        assert!((title - 300.0).abs() < 1.0 && (from - 200.0).abs() < 1.0, "title {title} album {from}");
+        // a title too long to fit alone still gets cut, once the album line is gone
+        let (tree, root) = lay_out(row().child(div().size(700.0, 20.0).min_w(0.0)).child(div().size(400.0, 20.0).min_w(0.0).shrink(1000.0)), 500.0, 20.0);
+        let kids = tree.children(root).unwrap();
+        let (title, from) = (tree.layout(kids[0]).unwrap().size.width, tree.layout(kids[1]).unwrap().size.width);
+        assert!(title > 495.0 && from < 5.0, "title {title} album {from}");
     }
 
     #[test]
