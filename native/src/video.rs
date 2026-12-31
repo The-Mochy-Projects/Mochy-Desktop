@@ -1417,8 +1417,10 @@ fn run_yt_video(
     wake: &Wake,
 ) {
     let (Some(init_r), Some(idx_r)) = (stream.init_range, stream.index_range) else { return };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    // one worker thread runs the segment downloads, so the next segment arrives while this thread decodes
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build() else { return };
     let Some(http) = yt_http_client() else { return };
+    let stream = Arc::new(stream);
 
     let Some(init_bytes) = rt.block_on(fetch_yt_range(http, &stream, init_r.0, init_r.1)) else { return };
     let Some(init) = parse_moov_init(&init_bytes) else { return };
@@ -1435,11 +1437,13 @@ fn run_yt_video(
     let mut whole_scaler = YuvScaler::default();
     let mut whole: Vec<u8> = Vec::new();
     let mut hidden_since: Option<Instant> = None;
+    let mut ahead = SegmentPrefetch::default();
 
     while !stop.load(Ordering::Relaxed) {
         if !visible.load(Ordering::Relaxed) {
             let since = *hidden_since.get_or_insert_with(Instant::now);
             if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
+                ahead.clear();
                 decoder = None;
                 pending.clear();
                 pending.shrink_to_fit();
@@ -1478,11 +1482,17 @@ fn run_yt_video(
                 return;
             }
         }
-        let Some(frag_bytes) = rt.block_on(fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end)) else {
+        let prefetched = ahead.take(seg_idx).and_then(|handle| rt.block_on(handle).ok().flatten());
+        let fetched = match prefetched {
+            Some(bytes) => Some(bytes),
+            None => rt.block_on(fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end)),
+        };
+        let Some(frag_bytes) = fetched else {
             std::thread::sleep(Duration::from_millis(300));
             continue;
         };
         last_seg = Some(seg_idx);
+        ahead.fill(&rt, http, &stream, &segments, seg_idx);
         let samples = parse_fragment_samples(&frag_bytes, &init);
         if samples.is_empty() {
             continue;
@@ -1502,6 +1512,7 @@ fn run_yt_video(
             while !visible.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let since = *hidden_since.get_or_insert_with(Instant::now);
                 if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
+                    ahead.clear();
                     decoder = None;
                     pending.clear();
                     pending.shrink_to_fit();
@@ -1609,6 +1620,59 @@ fn run_yt_video(
     }
 }
 
+// how many segments past the one being decoded are downloaded ahead of time
+const PREFETCH_SEGMENTS: usize = 1;
+
+// segment downloads already started for the segments right after the one being decoded
+#[derive(Default)]
+struct SegmentPrefetch {
+    queue: VecDeque<(usize, tokio::task::JoinHandle<Option<Vec<u8>>>)>,
+}
+
+impl SegmentPrefetch {
+    // hands over the download for idx when it is the next one queued, and drops the rest after a jump
+    fn take(&mut self, idx: usize) -> Option<tokio::task::JoinHandle<Option<Vec<u8>>>> {
+        match self.queue.front() {
+            Some((front, _)) if *front == idx => self.queue.pop_front().map(|(_, handle)| handle),
+            Some(_) => {
+                self.clear();
+                None
+            }
+            None => None,
+        }
+    }
+
+    // starts downloads for the segments after current until PREFETCH_SEGMENTS are queued
+    fn fill(&mut self, rt: &tokio::runtime::Runtime, http: &'static reqwest::Client, stream: &Arc<VideoStreamInfo>, segments: &[SidxSegment], current: usize) {
+        let queued: Vec<usize> = self.queue.iter().map(|(idx, _)| *idx).collect();
+        for idx in segments_to_prefetch(&queued, current, PREFETCH_SEGMENTS, segments.len()) {
+            let seg = segments[idx];
+            let stream = stream.clone();
+            let handle = rt.spawn(async move { fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end).await });
+            self.queue.push_back((idx, handle));
+        }
+    }
+
+    fn clear(&mut self) {
+        for (_, handle) in self.queue.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for SegmentPrefetch {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+// the segment indices to start downloading so the ones after current are queued in order, up to depth of them
+fn segments_to_prefetch(queued: &[usize], current: usize, depth: usize, total: usize) -> Vec<usize> {
+    let first = queued.last().map_or(current + 1, |last| last + 1).max(current + 1);
+    let room = depth.saturating_sub(queued.len());
+    (first..total).take(room).collect()
+}
+
 fn find_segment(segments: &[SidxSegment], secs: f64) -> usize {
     segments
         .iter()
@@ -1634,6 +1698,16 @@ async fn fetch_yt_range(http: &reqwest::Client, stream: &VideoStreamInfo, start:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefetches_the_segments_right_after_the_current_one() {
+        assert_eq!(segments_to_prefetch(&[], 3, 1, 10), vec![4]);
+        assert_eq!(segments_to_prefetch(&[4], 3, 1, 10), Vec::<usize>::new());
+        assert_eq!(segments_to_prefetch(&[], 3, 3, 10), vec![4, 5, 6]);
+        assert_eq!(segments_to_prefetch(&[5], 4, 3, 10), vec![6, 7]);
+        assert_eq!(segments_to_prefetch(&[], 8, 3, 10), vec![9]);
+        assert_eq!(segments_to_prefetch(&[], 9, 3, 10), Vec::<usize>::new());
+    }
 
     const MASTER: &str = "https://mvod.itunes.apple.com/itunes-assets/x/P123.m3u8";
     const LIST: &str = "#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n\
