@@ -1365,8 +1365,9 @@ impl InnerTube {
     }
 
     // finds the official music video id matching a song, or returns its own id when it already is a video
-    pub async fn find_music_video_id(&self, song: &SongItem) -> Option<String> {
-        if song.is_video() {
+    // skip holds videos the listener said not to show for this song
+    pub async fn find_music_video_id(&self, song: &SongItem, skip: &[String]) -> Option<String> {
+        if song.is_video() && !skip.contains(&song.id) {
             return Some(song.id.clone());
         }
         let artist = song.artist_names();
@@ -1418,7 +1419,7 @@ impl InnerTube {
                 .iter()
                 .filter_map(YTItem::song)
                 .map(|c| (fit(c), c.id.clone()))
-                .filter(|(f, _)| *f > 0)
+                .filter(|(f, id)| *f > 0 && !skip.contains(id))
                 .fold(None::<(u8, String)>, |best, cand| match best {
                     Some(b) if b.0 >= cand.0 => Some(b),
                     _ => Some(cand),

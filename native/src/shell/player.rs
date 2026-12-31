@@ -419,6 +419,7 @@ fn video_note(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &m
         super::VideoNote::NoVideo => "No music video for this song",
         super::VideoNote::CouldntLoad => "Couldn't load the music video right now",
         super::VideoNote::DoesntMatch => "No music video that matches this song",
+        super::VideoNote::Hidden => "This video won't show for this song again",
     };
     let pill = row()
         .px(14.0)

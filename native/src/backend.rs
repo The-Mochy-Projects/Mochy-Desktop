@@ -163,7 +163,8 @@ pub enum Reply {
     ArtistClip { id: String, clip: Option<PathBuf> },
     SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
     // found says whether the song has a music video at all, so a stream that couldn't be had reads apart
-    VideoStream { song_id: String, found: bool, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
+    // hidden counts the videos put away for the song, so the menu can offer them back
+    VideoStream { song_id: String, found: bool, hidden: usize, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
     // how many seconds the music video runs ahead of the song, once its sound has been matched up
     // none when the two couldn't be matched, and the video plays as it is
     // (song second, seconds ahead) points through the song, none when the video's sound doesn't match
@@ -386,7 +387,9 @@ enum Request {
     ModuleShare(Module),
     ArtistClip { id: String, url: String, high_quality: bool },
     SongAbout(SongItem),
-    VideoStream { song: SongItem, high_quality: bool },
+    // skip is a video the listener just said not to show for this song, kept from now on; unhide lets the
+    // ones put away before show again
+    VideoStream { song: SongItem, high_quality: bool, skip: Option<String>, unhide: bool },
     DownloadUpdate(Release),
     McpRestart,
 }
@@ -1450,12 +1453,20 @@ impl Backend {
                                     .await;
                                     None
                                 }
-                                Request::VideoStream { song, high_quality } => {
+                                Request::VideoStream { song, high_quality, skip, unhide } => {
                                     let song_id = song.id.clone();
                                     let dir = library.data_dir();
+                                    if unhide {
+                                        crate::video_memory::unblock(&dir, &song_id);
+                                    }
+                                    if let Some(video) = skip {
+                                        crate::video_memory::block(&dir, &song_id, &video);
+                                    }
+                                    let blocked = crate::video_memory::blocked(&dir, &song_id);
+                                    let hidden = blocked.len();
                                     // which video goes with a song is asked every time: youtube's answer changes, and a
                                     // stage one time and the music video the next is part of the fun
-                                    let found_id = innertube.find_music_video_id(&song).await;
+                                    let found_id = innertube.find_music_video_id(&song, &blocked).await;
                                     // lining the video's sound up with the song starts right away, beside fetching
                                     // the picture; the cover stays up until the first answer is in, so the picture
                                     // first shows already in step
@@ -1516,7 +1527,7 @@ impl Backend {
                                         }
                                         None => None,
                                     };
-                                    Some(Reply::VideoStream { song_id, found, stream })
+                                    Some(Reply::VideoStream { song_id, found, hidden, stream })
                                 }
                                 Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
                                 Request::ModuleCatalog => Some(Reply::ModuleCatalog(modules::catalog(&innertube.http).await)),
@@ -2002,7 +2013,17 @@ impl Backend {
     }
 
     pub fn video_stream(&self, song: SongItem, high_quality: bool) {
-        let _ = self.requests.send(Request::VideoStream { song, high_quality });
+        let _ = self.requests.send(Request::VideoStream { song, high_quality, skip: None, unhide: false });
+    }
+
+    // looks for another video for the song, and never shows this one with it again
+    pub fn video_stream_without(&self, song: SongItem, high_quality: bool, video_id: String) {
+        let _ = self.requests.send(Request::VideoStream { song, high_quality, skip: Some(video_id), unhide: false });
+    }
+
+    // lets the videos put away for the song show again, and looks for one
+    pub fn video_stream_unhidden(&self, song: SongItem, high_quality: bool) {
+        let _ = self.requests.send(Request::VideoStream { song, high_quality, skip: None, unhide: true });
     }
 
     pub fn profile(&self, edit: ProfileEdit) {

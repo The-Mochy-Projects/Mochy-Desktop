@@ -55,6 +55,8 @@ enum Act {
     Delete,
     SongDetails,
     ToggleYtVideo,
+    HideVideo,
+    UnhideVideos,
     ToggleHqCovers,
     SleepTimer,
     Output,
@@ -333,6 +335,16 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                         defaults.insert(0, Item(Act::PlayFrom, "swap", "Switch provider"));
                     }
                 }
+                // the video over the cover can be put away for this song, a cover or a stage someone else
+                // filmed that slipped through
+                if let Some(at) = defaults.iter().position(|item| item.0 == Act::ToggleYtVideo) {
+                    if shell.has_hidden_videos() {
+                        defaults.insert(at + 1, Item(Act::UnhideVideos, "play", "Show hidden videos again"));
+                    }
+                    if shell.showing_video_id().is_some() {
+                        defaults.insert(at + 1, Item(Act::HideVideo, "close", "Don't show this video"));
+                    }
+                }
                 let extra = defaults.into_iter().filter(|item| !themed.iter().any(|theme| theme.0 == item.0)).collect();
                 if !themed.is_empty() {
                     groups.push(themed);
@@ -481,6 +493,16 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         }
         shell.sheet.return_to_actions = true;
         shell.sheet.page = page;
+        return;
+    }
+    // putting the video away or bringing hidden ones back closes the menu, so the cover is seen coming back
+    if matches!(act, Act::HideVideo | Act::UnhideVideos) {
+        shell.sheet.close();
+        if act == Act::HideVideo {
+            shell.hide_video();
+        } else {
+            shell.unhide_videos();
+        }
         return;
     }
     // these keep the sheet open while flipping a player toggle in place

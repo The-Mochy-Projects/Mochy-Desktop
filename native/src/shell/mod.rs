@@ -247,6 +247,8 @@ pub struct Shell {
     early_video_offsets: Option<(String, String, Option<Vec<(f64, f64)>>)>,
     // why the cover stays up instead of a music video, for which song, and since when, so the player can say so
     video_note: Option<(String, VideoNote, std::time::Instant)>,
+    // the song whose videos were put away with "Don't show this video", so the menu can offer them back
+    videos_hidden_for: Option<String>,
     yt_ambient: player::VideoAmbient,
     col_canvas: Option<crate::canvas::CanvasPlayer>,
     col_canvas_image: Option<crate::gfx::ImageId>,
@@ -443,6 +445,7 @@ impl Shell {
             yt_video_image: None,
             early_video_offsets: None,
             video_note: None,
+            videos_hidden_for: None,
             yt_ambient: player::VideoAmbient::default(),
             col_canvas: None,
             col_canvas_image: None,
@@ -652,7 +655,12 @@ impl Shell {
                         }
                     }
                 }
-                Reply::VideoStream { song_id, found, stream } => {
+                Reply::VideoStream { song_id, found, hidden, stream } => {
+                    if hidden > 0 {
+                        self.videos_hidden_for = Some(song_id.clone());
+                    } else if self.videos_hidden_for.as_deref() == Some(song_id.as_str()) {
+                        self.videos_hidden_for = None;
+                    }
                     if self.current.as_ref().is_some_and(|s| s.id == song_id) && settings_prefs::yt_video_enabled(&self.settings) {
                         if let Some(old) = self.yt_video.take() {
                             old.dispose(renderer);
@@ -2256,9 +2264,42 @@ pub(crate) enum VideoNote {
     CouldntLoad,
     // the video found doesn't sound like the song, a live cut or a remix, so it isn't shown
     DoesntMatch,
+    // the listener put the video away for this song, and another is being looked for
+    Hidden,
 }
 
 impl Shell {
+    // the video showing over the cover of the song playing, if one is
+    pub(crate) fn showing_video_id(&self) -> Option<String> {
+        let song = self.current.as_ref()?;
+        self.yt_video.as_ref().filter(|v| v.song_id() == song.id && !v.doesnt_match()).map(|v| v.video_id().to_string())
+    }
+
+    // puts the video away for this song from now on: the cover comes back at once, and another video is
+    // looked for in its place
+    pub(crate) fn hide_video(&mut self) {
+        let (Some(song), Some(video_id)) = (self.current.clone(), self.showing_video_id()) else { return };
+        if let Some(yt) = self.yt_video.as_ref() {
+            // the same as a video that isn't the song: the cover stays up until the next one comes
+            yt.set_offsets(None);
+        }
+        self.video_note = Some((song.id.clone(), VideoNote::Hidden, std::time::Instant::now()));
+        self.backend.video_stream_without(song, settings_prefs::canvas_high_quality(&self.settings), video_id);
+    }
+
+    // whether videos were put away for the song playing
+    pub(crate) fn has_hidden_videos(&self) -> bool {
+        self.current.as_ref().is_some_and(|s| self.videos_hidden_for.as_deref() == Some(s.id.as_str()))
+    }
+
+    // lets the song's put away videos show again
+    pub(crate) fn unhide_videos(&mut self) {
+        let Some(song) = self.current.clone() else { return };
+        self.videos_hidden_for = None;
+        self.toast("Hidden videos can show again for this song.".into());
+        self.backend.video_stream_unhidden(song, settings_prefs::canvas_high_quality(&self.settings));
+    }
+
     // what to say about the missing music video for the song playing, and how long ago that became known
     pub(crate) fn video_note(&mut self) -> Option<(VideoNote, f32)> {
         let song = self.current.as_ref()?.id.clone();
@@ -2267,7 +2308,7 @@ impl Shell {
         }
         let unmatched = self.yt_video.as_ref().is_some_and(|v| v.song_id() == song && v.doesnt_match());
         let known = self.video_note.as_ref().filter(|(s, _, _)| *s == song).map(|(_, note, _)| *note);
-        if unmatched && known != Some(VideoNote::DoesntMatch) {
+        if unmatched && !matches!(known, Some(VideoNote::DoesntMatch | VideoNote::Hidden)) {
             self.video_note = Some((song.clone(), VideoNote::DoesntMatch, std::time::Instant::now()));
         }
         self.video_note.as_ref().filter(|(s, _, _)| *s == song).map(|(_, note, since)| (*note, since.elapsed().as_secs_f32()))

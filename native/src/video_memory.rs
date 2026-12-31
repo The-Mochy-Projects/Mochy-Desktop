@@ -90,6 +90,54 @@ pub(crate) fn remember_lined_up(dir: &Path, song: &str, video: &str, offsets: Op
     });
 }
 
+// videos the listener said not to show for a song, from the player's menu
+static BLOCKED: Mutex<Option<(PathBuf, HashMap<String, Vec<String>>)>> = Mutex::new(None);
+
+fn with_blocked<T>(dir: &Path, f: impl FnOnce(&Path, &mut HashMap<String, Vec<String>>) -> T) -> Option<T> {
+    let mut slot = BLOCKED.lock().ok()?;
+    if slot.is_none() {
+        let path = dir.join("video-blocked.json");
+        let all = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<HashMap<String, Vec<String>>>(&bytes).ok())
+            .unwrap_or_default();
+        *slot = Some((path, all));
+    }
+    slot.as_mut().map(|(path, all)| f(path, all))
+}
+
+pub(crate) fn blocked(dir: &Path, song: &str) -> Vec<String> {
+    with_blocked(dir, |_, all| all.get(song).cloned().unwrap_or_default()).unwrap_or_default()
+}
+
+pub(crate) fn block(dir: &Path, song: &str, video: &str) {
+    with_blocked(dir, |path, all| {
+        let videos = all.entry(song.to_string()).or_default();
+        if !videos.iter().any(|v| v == video) {
+            videos.push(video.to_string());
+        }
+        write_blocked(path, all);
+    });
+}
+
+// lets every video put away for the song show again
+pub(crate) fn unblock(dir: &Path, song: &str) {
+    with_blocked(dir, |path, all| {
+        if all.remove(song).is_some() {
+            write_blocked(path, all);
+        }
+    });
+}
+
+fn write_blocked(path: &Path, all: &HashMap<String, Vec<String>>) {
+    if let Ok(bytes) = serde_json::to_vec(all) {
+        let temp = path.with_extension("json.tmp");
+        if std::fs::write(&temp, bytes).is_ok() {
+            let _ = std::fs::rename(&temp, path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +155,12 @@ mod tests {
         assert!(line.whole);
         assert_eq!(lined_up(&dir, "song", "trailer").unwrap().offsets, None);
         assert!(lined_up(&dir, "song", "stage").is_none());
+        block(&dir, "song", "cover");
+        *BLOCKED.lock().unwrap() = None;
+        assert_eq!(blocked(&dir, "song"), vec!["cover".to_string()]);
+        assert!(blocked(&dir, "other").is_empty());
+        unblock(&dir, "song");
+        assert!(blocked(&dir, "song").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
