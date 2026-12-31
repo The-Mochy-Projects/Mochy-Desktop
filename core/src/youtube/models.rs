@@ -319,4 +319,6 @@ pub struct VideoStreamInfo {
     pub index_range: Option<(u64, u64)>,
     pub content_length: Option<u64>,
     pub duration: Option<f64>,
+    // the same video at lower resolutions, sharpest first, to fall back to when decoding can't keep up
+    pub lower: Vec<VideoStreamInfo>,
 }

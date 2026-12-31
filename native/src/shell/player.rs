@@ -397,7 +397,42 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     let speaker = shell.steered().is_none_or(|r| r.volume.is_some()).then(|| volume::control(shell, ui, anim));
     let corner = corner_buttons(shell, ui, speaker).opacity(corner_alpha);
     ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 24.0 - CORNER_HEIGHT, 196.0, CORNER_HEIGHT));
+    video_note(shell, ui, scene, text_system, w);
     flight.settle(scene);
+}
+
+// how long the note about a missing music video stays, and how long it takes to come and go
+const NOTE_HOLD: f32 = 5.0;
+const NOTE_FADE: f32 = 0.6;
+
+// a small note at the top when the cover stays up because there's no music video, or none that sounds like
+// the song, so a still cover doesn't look like something broke. it shows for a few seconds and goes
+fn video_note(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32) {
+    let Some((note, age)) = shell.video_note() else { return };
+    let alpha = (age / NOTE_FADE).min(1.0).min(((NOTE_HOLD + NOTE_FADE) - age) / NOTE_FADE).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return;
+    }
+    // keep drawing frames while it fades
+    ui.keep_moving();
+    let words = match note {
+        super::VideoNote::NoVideo => "No music video for this song",
+        super::VideoNote::CouldntLoad => "Couldn't load the music video right now",
+        super::VideoNote::DoesntMatch => "No music video that matches this song",
+    };
+    let pill = row()
+        .px(14.0)
+        .py(7.0)
+        .gap(7.0)
+        .align_center()
+        .radius(16.0)
+        .bg(Color::BLACK.with_alpha(0.42))
+        .stroke(0.75, Color::WHITE.with_alpha(0.12))
+        .opacity(alpha)
+        .child(icon("info", 12.0, Color::WHITE.with_alpha(0.8)))
+        .child(text(words, font(12.5, Color::WHITE.with_alpha(0.85))));
+    let width = 320.0;
+    ui.render(scene, text_system, row().w_full().center().child(pill), Rect::new((w - width) * 0.5, 30.0, width, 32.0));
 }
 
 // the edge to edge look, the cover filling its side and melting into the wash with a reflection under it and the song over its foot
