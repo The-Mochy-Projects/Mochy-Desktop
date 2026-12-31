@@ -27,6 +27,23 @@ pub struct InnerTube {
     proxy_port: RwLock<u16>,
 }
 
+// words in a video's title that mark it as something other than the song itself
+const NOT_THE_SONG: &[&str] = &[
+    "trailer", "teaser", "preview", "highlight medley", "behind", "making", "reaction", "dance practice", "practice", "choreography",
+    "fancam", "focus", "concept film", "comeback show", "showcase", "interview", "episode", "vlog", "challenge", "cover", "shorts", "mmd", "fan made", "fanmade", "amv", "fmv", "edit audio", "sped up", "slowed", "8d audio", "nightcore",
+    "original song", "원곡", "covered by", "remake", "리메이크", "cheering guide", "응원법", "fan chant", "fanchant",
+];
+
+// words in a title that mark a stage or a live show, the only kind of someone else's upload that's taken
+const STAGE: &[&str] = &[
+    "stage", "live", "무대", "라이브", "performance", "inkigayo", "인기가요", "music bank", "뮤직뱅크", "m countdown", "mcountdown",
+    "엠카", "show champion", "쇼챔", "음악중심", "music core", "the show", "더쇼", "studio choom", "cdtv", "concert", "콘서트", "festival",
+    "페스티벌", "lollapalooza", "coachella", "mama", "awards", "가요대전", "가요대축제", "가요제", "show!", "simply k-pop",
+];
+
+// words in a title that mark a lyric video
+const LYRICS: &[&str] = &["lyrics", "lyric video", "lyric", "가사", "color coded", "han/rom/eng"];
+
 impl InnerTube {
     pub fn new() -> Arc<Self> {
         let http = Client::builder()
@@ -1356,34 +1373,71 @@ impl InnerTube {
         if song.title.trim().is_empty() || artist.trim().is_empty() {
             return None;
         }
-        let found = self.search(&format!("{} {}", song.title, artist), "videos").await.ok()?;
+        let query = format!("{} {}", song.title, artist);
         let want_title = fold_match(&song.title);
         let want_artists: Vec<String> = split_artists(&artist);
-        let matches_song = |cand: &SongItem| {
+        // a trailer, teaser or the like shares the song's title but isn't the song, unless the song's own title says so
+        let song_lower = song.title.to_lowercase();
+        let is_extra = |title: &str| {
+            let lower = title.to_lowercase();
+            NOT_THE_SONG.iter().any(|word| lower.contains(word) && !song_lower.contains(word))
+        };
+        // how well a result fits: 0 it isn't the song's video, 1 a stage or show someone else put up, 2 an upload
+        // from the artist's own channel, 3 an official music video
+        let is_lyrics = |title: &str| {
+            let lower = title.to_lowercase();
+            LYRICS.iter().any(|word| lower.contains(word) && !song_lower.contains(word))
+        };
+        let fit = |cand: &SongItem| -> u8 {
             let ct = fold_match(&cand.title);
             let title_ok = !want_title.is_empty() && !ct.is_empty() && (ct.contains(&want_title) || want_title.contains(&ct));
-            if !title_ok {
-                return false;
+            // a lyric video covers the picture in text, which is worse than the cover
+            if !title_ok || is_extra(&cand.title) || is_lyrics(&cand.title) {
+                return 0;
             }
-            let cand_artists: Vec<String> = cand.artists.iter().flat_map(|a| split_artists(&a.name)).collect();
-            want_artists.iter().any(|wa| {
-                cand_artists.iter().any(|ca| ca.contains(wa.as_str()) || wa.contains(ca.as_str()))
-            })
+            let channels: Vec<String> = cand.artists.iter().flat_map(|a| split_artists(&a.name)).map(|c| channel_name(&c)).collect();
+            let from_artist = want_artists.iter().any(|wa| channels.iter().any(|c| c == wa));
+            // a channel can go by the latin name while the song carries the korean one (CHUU vs 츄), and the
+            // video title then usually has both
+            let words = format!(" {} ", title_words(&cand.title));
+            let names_artist = want_artists.iter().any(|wa| words.contains(&format!(" {wa} ")));
+            let official = cand.music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_OMV");
+            let lower = cand.title.to_lowercase();
+            let a_stage = STAGE.iter().any(|word| lower.contains(word));
+            match (official, from_artist, names_artist) {
+                (true, true, _) | (true, _, true) => 3,
+                (_, true, _) => 2,
+                // someone else's upload only when it's a stage or a show, not a fan's animation or edit
+                (_, _, true) if a_stage => 1,
+                _ => 0,
+            }
         };
-        let omv = found
-            .items
-            .iter()
-            .filter_map(YTItem::song)
-            .find(|c| c.music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_OMV") && matches_song(c));
-        if let Some(m) = omv {
-            return Some(m.id.clone());
+        // the best fit wins, and among equals the one youtube ranked first
+        let best_of = |items: &[YTItem]| {
+            items
+                .iter()
+                .filter_map(YTItem::song)
+                .map(|c| (fit(c), c.id.clone()))
+                .filter(|(f, _)| *f > 0)
+                .fold(None::<(u8, String)>, |best, cand| match best {
+                    Some(b) if b.0 >= cand.0 => Some(b),
+                    _ => Some(cand),
+                })
+        };
+        let found = self.search(&query, "videos").await.ok()?;
+        let first = best_of(&found.items);
+        if first.as_ref().is_some_and(|(f, _)| *f >= 2) {
+            return first.map(|(_, id)| id);
         }
-        found
-            .items
-            .iter()
-            .filter_map(YTItem::song)
-            .find(|c| matches_song(c))
-            .map(|c| c.id.clone())
+        // the artist's own video can rank below other uploads, so ask once more for it by name
+        let again = match self.search(&format!("{query} MV"), "videos").await {
+            Ok(more) => best_of(&more.items),
+            Err(_) => None,
+        };
+        match (first, again) {
+            (Some(a), Some(b)) => Some(if b.0 > a.0 { b.1 } else { a.1 }),
+            (a, b) => a.or(b).map(|(_, id)| id),
+        }
     }
 
     // resolves an adaptive h.264 mp4 video stream for pure rust playback in the player cover
@@ -1882,6 +1936,27 @@ pub(super) fn fold_match(raw: &str) -> String {
         .join(" ")
 }
 
+// a channel's name without the words youtube and labels add to it, so "BLACKPINK - Topic" and
+// "BLACKPINK Official" are both "blackpink" while "blackpink subs" stays a fan channel
+fn channel_name(folded: &str) -> String {
+    let mut words: Vec<&str> = folded.split_whitespace().collect();
+    while words.len() > 1 && matches!(*words.last().unwrap(), "topic" | "official" | "vevo" | "channel") {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+// every word of a title, brackets included, so "[MV] CHUU(츄) _ Christmas Tree" gives "mv chuu 츄 christmas tree"
+fn title_words(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn split_artists(raw: &str) -> Vec<String> {
     let lower = raw
         .to_lowercase()
@@ -1921,6 +1996,21 @@ mod tests {
         // the 30 fps 480p wins over the 60 fps one even with a lower bitrate
         assert_eq!(lower, vec![(480, "https://v/480-2-30"), (360, "https://v/360-1-30")]);
         assert!(picked.lower.iter().all(|s| s.lower.is_empty()));
+    }
+
+    #[test]
+    fn channel_name_drops_only_what_youtube_and_labels_add() {
+        assert_eq!(channel_name("blackpink topic"), "blackpink");
+        assert_eq!(channel_name("rescene official"), "rescene");
+        assert_eq!(channel_name("rescene subs"), "rescene subs");
+        assert_eq!(channel_name("official"), "official");
+    }
+
+    #[test]
+    fn title_words_keep_what_brackets_hold() {
+        assert_eq!(title_words("[MV] CHUU(츄) _ Christmas Tree"), "mv chuu 츄 christmas tree");
+        assert!(format!(" {} ", title_words("[MV] CHUU(츄) _ Christmas Tree")).contains(" 츄 "));
+        assert!(!format!(" {} ", title_words("Jingle Bells | Christmas Songs")).contains(" v "));
     }
 
     // a real song's link before and after playback starts fresh, the second asked anew and served over the new connections
