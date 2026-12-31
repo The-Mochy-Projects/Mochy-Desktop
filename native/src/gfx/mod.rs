@@ -17,6 +17,7 @@ mod schedule;
 mod selection;
 pub(crate) use selection::Graphics;
 mod text;
+mod yuv;
 
 pub use blur::BlurQuality;
 #[allow(unused_imports)]
@@ -31,6 +32,7 @@ pub use runtime::{RuntimeShader, ShaderEffect};
 pub use scene::{Backdrop, BackdropBlur, Edge, Fill, Glow, GlowMode, GlyphAt, GlyphLook, Layer, Mask, Scene};
 #[allow(unused_imports)]
 pub use text::{Align, TextStyle, TextSystem, Weight};
+pub use yuv::YuvPlanes;
 pub(crate) use text::{Laid, INTER_BOLD};
 
 pub(crate) fn agsl_check(source: &str) -> Result<(), String> {

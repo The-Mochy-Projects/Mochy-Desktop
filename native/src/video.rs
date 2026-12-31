@@ -2,7 +2,7 @@
 
 use crate::backend::Wake;
 use crate::canvas::{LiveBackdrop, SoftBlur};
-use crate::gfx::{Gpu, ImageId, Renderer};
+use crate::gfx::{Gpu, ImageId, Renderer, YuvPlanes};
 use mochy_core::youtube::models::VideoStreamInfo;
 use crate::h264::{shown_places, H264Decoder};
 use rust_h264::decoder::{ChromaFormat, Frame};
@@ -1277,10 +1277,15 @@ pub struct YoutubeVideoPlayer {
     paused: Arc<AtomicBool>,
     clock_ms: Arc<AtomicU64>,
     latest: Arc<Mutex<FrameSlot>>,
+    // the newest decoded 8-bit picture, converted to rgba on the gpu when it is uploaded
+    latest_yuv: Arc<Mutex<Option<Frame>>>,
     latest_edges: Arc<Mutex<Option<VideoEdgeColors>>>,
     background: Arc<LiveBackdrop>,
     bg_texture: Option<ImageId>,
     texture: Option<ImageId>,
+    // converts on the cpu instead when the gpu conversion isn't available
+    cpu_scaler: YuvScaler,
+    cpu_buf: Vec<u8>,
 }
 
 impl YoutubeVideoPlayer {
@@ -1294,9 +1299,11 @@ impl YoutubeVideoPlayer {
         let paused = Arc::new(AtomicBool::new(false));
         let clock_ms = Arc::new(AtomicU64::new(0));
         let latest = Arc::new(Mutex::new(FrameSlot::default()));
+        let latest_yuv: Arc<Mutex<Option<Frame>>> = Arc::new(Mutex::new(None));
         let latest_edges: Arc<Mutex<Option<VideoEdgeColors>>> = Arc::new(Mutex::new(None));
         let background = Arc::new(LiveBackdrop::default());
         let backdrop = background.clone();
+        let yuv_bg = latest_yuv.clone();
         let (stop_bg, vis_bg, hib_bg, paused_bg, clk_bg, frames, edges) = (
             stop.clone(),
             visible.clone(),
@@ -1307,7 +1314,8 @@ impl YoutubeVideoPlayer {
             latest_edges.clone(),
         );
         let _ = std::thread::Builder::new().name("mochy-yt-video".into()).spawn(move || {
-            run_yt_video(stream, side, side, &stop_bg, &vis_bg, &hib_bg, &paused_bg, &clk_bg, &frames, &edges, &backdrop, &wake);
+            let out = VideoOut { frames: &frames, yuv: &yuv_bg, edges: &edges, backdrop: &backdrop };
+            run_yt_video(stream, side, side, &stop_bg, &vis_bg, &hib_bg, &paused_bg, &clk_bg, &out, &wake);
         });
         Self {
             song_id,
@@ -1319,10 +1327,13 @@ impl YoutubeVideoPlayer {
             paused,
             clock_ms,
             latest,
+            latest_yuv,
             latest_edges,
             background,
             bg_texture: None,
             texture: None,
+            cpu_scaler: YuvScaler::default(),
+            cpu_buf: Vec::new(),
         }
     }
 
@@ -1348,7 +1359,36 @@ impl YoutubeVideoPlayer {
 
     pub fn upload(&mut self, gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
         self.background.upload(gpu, renderer, &mut self.bg_texture);
-        FrameSlot::upload(&self.latest, gpu, renderer, &mut self.texture, self.width, self.height)
+        let yuv = self.latest_yuv.lock().ok().and_then(|mut s| s.take());
+        let frame = self.latest.lock().ok().and_then(|mut s| s.take_ready());
+        if yuv.is_none() && frame.is_none() {
+            return self.texture;
+        }
+        let (w, h) = (self.width, self.height);
+        let id = *self.texture.get_or_insert_with(|| renderer.upload_video_image(gpu, w, h));
+        if let Some(picture) = yuv {
+            let planes = YuvPlanes {
+                width: picture.width,
+                height: picture.height,
+                chroma_width: picture.chroma_width(),
+                chroma_height: picture.chroma_height(),
+                y: &picture.y,
+                u: &picture.u,
+                v: &picture.v,
+            };
+            if !renderer.update_image_yuv(gpu, id, &planes) {
+                self.cpu_buf.resize((w * h * 4) as usize, 0);
+                self.cpu_scaler.convert(&picture, w, h, &mut self.cpu_buf);
+                renderer.update_image_premul(gpu, id, w, h, &self.cpu_buf);
+            }
+        }
+        if let Some(rgba) = frame {
+            renderer.update_image_premul(gpu, id, w, h, &rgba);
+            if let Ok(mut s) = self.latest.lock() {
+                s.recycle(rgba);
+            }
+        }
+        self.texture
     }
 
     pub fn background_image(&self) -> Option<ImageId> {
@@ -1378,6 +1418,9 @@ impl YoutubeVideoPlayer {
         if let Ok(mut s) = self.latest.lock() {
             s.clear();
         }
+        if let Ok(mut s) = self.latest_yuv.lock() {
+            *s = None;
+        }
     }
 
     // stops decoding immediately and returns any texture id so the renderer can destroy it later
@@ -1385,6 +1428,9 @@ impl YoutubeVideoPlayer {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut s) = self.latest.lock() {
             s.clear();
+        }
+        if let Ok(mut s) = self.latest_yuv.lock() {
+            *s = None;
         }
         self.background.clear();
         self.texture.take().into_iter().chain(self.bg_texture.take()).collect()
@@ -1403,6 +1449,29 @@ impl Drop for YoutubeVideoPlayer {
     }
 }
 
+// where the video thread hands its pictures and edge colors to the player
+struct VideoOut<'a> {
+    frames: &'a Mutex<FrameSlot>,
+    yuv: &'a Mutex<Option<Frame>>,
+    edges: &'a Mutex<Option<VideoEdgeColors>>,
+    backdrop: &'a LiveBackdrop,
+}
+
+impl VideoOut<'_> {
+    fn clear(&self) {
+        if let Ok(mut slot) = self.frames.lock() {
+            slot.clear();
+        }
+        if let Ok(mut slot) = self.yuv.lock() {
+            *slot = None;
+        }
+        self.backdrop.clear();
+    }
+}
+
+// the side of the small rgba copy that 8-bit pictures are sampled from for the ambient edge colors
+const EDGE_SAMPLE_SIDE: u32 = 96;
+
 // plays the stream, and when decoding it can't keep up with the audio moves on to the next lower
 // resolution the video has, picking up at the same point in the song
 #[allow(clippy::too_many_arguments)]
@@ -1415,16 +1484,14 @@ fn run_yt_video(
     hibernate_now: &AtomicBool,
     paused: &AtomicBool,
     clock_ms: &AtomicU64,
-    frames: &Mutex<FrameSlot>,
-    edges: &Mutex<Option<VideoEdgeColors>>,
-    backdrop: &LiveBackdrop,
+    out: &VideoOut,
     wake: &Wake,
 ) {
     let mut lower = stream.lower.clone().into_iter();
     let mut current = VideoStreamInfo { lower: Vec::new(), ..stream };
     loop {
         let has_lower = lower.len() > 0;
-        let too_slow = play_yt_stream(current, has_lower, width, height, stop, visible, hibernate_now, paused, clock_ms, frames, edges, backdrop, wake);
+        let too_slow = play_yt_stream(current, has_lower, width, height, stop, visible, hibernate_now, paused, clock_ms, out, wake);
         match lower.next() {
             Some(next) if too_slow && !stop.load(Ordering::Relaxed) => current = next,
             _ => return,
@@ -1445,9 +1512,7 @@ fn play_yt_stream(
     hibernate_now: &AtomicBool,
     paused: &AtomicBool,
     clock_ms: &AtomicU64,
-    frames: &Mutex<FrameSlot>,
-    edges: &Mutex<Option<VideoEdgeColors>>,
-    backdrop: &LiveBackdrop,
+    out: &VideoOut,
     wake: &Wake,
 ) -> bool {
     let (Some(init_r), Some(idx_r)) = (stream.init_range, stream.index_range) else { return false };
@@ -1473,7 +1538,9 @@ fn play_yt_stream(
     let mut decoder: Option<H264Decoder> = None;
     let mut pending: VecDeque<Frame> = VecDeque::new();
     let mut scaler = YuvScaler::default();
-    let mut buf = vec![0u8; frame_bytes];
+    let mut edge_scaler = YuvScaler::default();
+    let mut edge_buf: Vec<u8> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
     let mut last_seg: Option<usize> = None;
     let mut last_edge_sample: Option<Instant> = None;
     let mut blur = SoftBlur::default();
@@ -1499,11 +1566,8 @@ fn play_yt_stream(
                     buf = Vec::new();
                 }
                 scaler = YuvScaler::default();
-                backdrop.clear();
+                out.clear();
                 blur = SoftBlur::default();
-                if let Ok(mut slot) = frames.lock() {
-                    slot.clear();
-                }
             }
             std::thread::sleep(Duration::from_millis(120));
             continue;
@@ -1592,11 +1656,8 @@ fn play_yt_stream(
                         buf = Vec::new();
                     }
                     scaler = YuvScaler::default();
-                    backdrop.clear();
+                    out.clear();
                     blur = SoftBlur::default();
-                    if let Ok(mut slot) = frames.lock() {
-                        slot.clear();
-                    }
                     seeked_away = true;
                     break;
                 }
@@ -1633,26 +1694,47 @@ fn play_yt_stream(
                     break;
                 }
                 decoded_secs += dt;
-                // skip color conversion while fast forwarding through a segment after a seek
-                if pts + 0.12 >= live_secs {
+                if pts + 0.12 >= live_secs && frame.bit_depth == 8 {
+                    let work = Instant::now();
+                    // 8-bit pictures go to the player as they are and are converted on the gpu; the
+                    // background and edge colours only need a small copy, made here on the cpu
+                    if out.backdrop.is_enabled() {
+                        let (ww, wh) = whole_frame_size(frame.width, frame.height);
+                        whole.resize((ww * wh * 4) as usize, 0);
+                        whole_scaler.convert(&frame, ww, wh, &mut whole);
+                        blur.publish(out.backdrop, &whole, ww, wh);
+                    } else if last_edge_sample.is_none_or(|t| t.elapsed() >= EDGE_SAMPLE_INTERVAL) {
+                        last_edge_sample = Some(Instant::now());
+                        edge_buf.resize((EDGE_SAMPLE_SIDE * EDGE_SAMPLE_SIDE * 4) as usize, 0);
+                        edge_scaler.convert(&frame, EDGE_SAMPLE_SIDE, EDGE_SAMPLE_SIDE, &mut edge_buf);
+                        if let Ok(mut slot) = out.edges.lock() {
+                            *slot = Some(sample_edge_colors(&edge_buf, EDGE_SAMPLE_SIDE, EDGE_SAMPLE_SIDE));
+                        }
+                    }
+                    if let Ok(mut slot) = out.yuv.lock() {
+                        *slot = Some(frame);
+                    }
+                    busy += work.elapsed();
+                    wake();
+                } else if pts + 0.12 >= live_secs {
                     let work = Instant::now();
                     if buf.len() != frame_bytes {
                         buf.resize(frame_bytes, 0);
                     }
                     scaler.convert(&frame, width, height, &mut buf);
                     // the background shows the whole video rather than the square cover, and its edge colours stand in when that's switched off
-                    if backdrop.is_enabled() {
+                    if out.backdrop.is_enabled() {
                         let (ww, wh) = whole_frame_size(frame.width, frame.height);
                         whole.resize((ww * wh * 4) as usize, 0);
                         whole_scaler.convert(&frame, ww, wh, &mut whole);
-                        blur.publish(backdrop, &whole, ww, wh);
+                        blur.publish(out.backdrop, &whole, ww, wh);
                     } else if last_edge_sample.is_none_or(|t| t.elapsed() >= EDGE_SAMPLE_INTERVAL) {
                         last_edge_sample = Some(Instant::now());
-                        if let Ok(mut slot) = edges.lock() {
+                        if let Ok(mut slot) = out.edges.lock() {
                             *slot = Some(sample_edge_colors(&buf, width, height));
                         }
                     }
-                    if let Ok(mut slot) = frames.lock() {
+                    if let Ok(mut slot) = out.frames.lock() {
                         slot.publish(&mut buf);
                     }
                     busy += work.elapsed();
