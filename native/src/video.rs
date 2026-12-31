@@ -1438,6 +1438,7 @@ fn run_yt_video(
     let mut whole: Vec<u8> = Vec::new();
     let mut hidden_since: Option<Instant> = None;
     let mut ahead = SegmentPrefetch::default();
+    let mut seen = SegmentCache::default();
     let mut warmed = false;
 
     while !stop.load(Ordering::Relaxed) {
@@ -1445,6 +1446,7 @@ fn run_yt_video(
             let since = *hidden_since.get_or_insert_with(Instant::now);
             if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
                 ahead.clear();
+                seen = SegmentCache::default();
                 decoder = None;
                 pending.clear();
                 pending.shrink_to_fit();
@@ -1483,14 +1485,31 @@ fn run_yt_video(
                 return;
             }
         }
-        let prefetched = ahead.take(seg_idx).and_then(|handle| rt.block_on(handle).ok().flatten());
-        let fetched = match prefetched {
-            Some(bytes) => Some(bytes),
-            None => rt.block_on(fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end)),
-        };
-        let Some(frag_bytes) = fetched else {
-            std::thread::sleep(Duration::from_millis(300));
-            continue;
+        // a segment played before comes back at once, so seeking back is instant
+        let frag_bytes = match seen.get(seg_idx) {
+            Some(bytes) => bytes,
+            None => {
+                let handle = ahead.take(seg_idx).unwrap_or_else(|| {
+                    let stream = stream.clone();
+                    rt.spawn(async move { fetch_yt_range(http, &stream, seg.byte_start, seg.byte_end).await })
+                });
+                match wait_for_segment(&rt, handle, &seg, clock_ms, stop) {
+                    Fetched::Ready(bytes) => {
+                        let bytes = Arc::new(bytes);
+                        seen.keep(seg_idx, bytes.clone());
+                        bytes
+                    }
+                    // the song was moved somewhere else while this downloaded, so go there instead of finishing it
+                    Fetched::Moved => {
+                        last_seg = None;
+                        continue;
+                    }
+                    Fetched::Failed => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        continue;
+                    }
+                }
+            }
         };
         last_seg = Some(seg_idx);
         // only one segment ahead until the first one has played, so the song's own audio isn't
@@ -1518,6 +1537,7 @@ fn run_yt_video(
                 let since = *hidden_since.get_or_insert_with(Instant::now);
                 if hibernate_now.load(Ordering::Relaxed) || since.elapsed() >= HIBERNATE_AFTER {
                     ahead.clear();
+                    seen = SegmentCache::default();
                     decoder = None;
                     pending.clear();
                     pending.shrink_to_fit();
@@ -1637,6 +1657,52 @@ const PREFETCH_MAX_BYTES: u64 = 16 * 1024 * 1024;
 struct SegmentPrefetch {
     queue: VecDeque<(usize, tokio::task::JoinHandle<Option<Vec<u8>>>)>,
 }
+
+// what waiting for a segment's download came to
+enum Fetched {
+    Ready(Vec<u8>),
+    Failed,
+    Moved,
+}
+
+// waits for a segment's download, giving it up as soon as the song is moved away from that segment,
+// so dragging the seek bar doesn't queue up downloads for every place it passed
+fn wait_for_segment(rt: &tokio::runtime::Runtime, handle: tokio::task::JoinHandle<Option<Vec<u8>>>, seg: &SidxSegment, clock_ms: &AtomicU64, stop: &AtomicBool) -> Fetched {
+    loop {
+        if handle.is_finished() {
+            return rt.block_on(handle).ok().flatten().map_or(Fetched::Failed, Fetched::Ready);
+        }
+        let now = clock_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        if stop.load(Ordering::Relaxed) || now < seg.pts_secs - 3.0 || now > seg.pts_secs + seg.dur_secs + 1.0 {
+            handle.abort();
+            return if stop.load(Ordering::Relaxed) { Fetched::Failed } else { Fetched::Moved };
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+// the segments already downloaded for this video, newest kept, up to SEEN_MAX_BYTES
+#[derive(Default)]
+struct SegmentCache {
+    kept: VecDeque<(usize, Arc<Vec<u8>>)>,
+}
+
+impl SegmentCache {
+    fn get(&self, idx: usize) -> Option<Arc<Vec<u8>>> {
+        self.kept.iter().find(|(i, _)| *i == idx).map(|(_, bytes)| bytes.clone())
+    }
+
+    fn keep(&mut self, idx: usize, bytes: Arc<Vec<u8>>) {
+        self.kept.retain(|(i, _)| *i != idx);
+        self.kept.push_back((idx, bytes));
+        while self.kept.iter().map(|(_, b)| b.len()).sum::<usize>() > SEEN_MAX_BYTES && self.kept.len() > 1 {
+            self.kept.pop_front();
+        }
+    }
+}
+
+// how much of a video's downloaded segments are kept for seeking back
+const SEEN_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 impl SegmentPrefetch {
     // hands over the download for idx when it is the next one queued, and drops the rest after a jump
