@@ -1388,7 +1388,7 @@ impl InnerTube {
 
     // resolves an adaptive h.264 mp4 video stream for pure rust playback in the player cover
     pub async fn video_stream(&self, video_id: &str, high_quality: bool) -> Result<VideoStreamInfo, String> {
-        let max_height = if high_quality { 720 } else { 480 };
+        let max_height = if high_quality { 1080 } else { 480 };
         self.playable_link(video_id, |response, client| {
             let picked = self.pick_video_stream(response, client, video_id, max_height)?;
             let link = Link { url: picked.url.clone(), headers: picked.headers.clone(), size: picked.content_length };
@@ -1427,10 +1427,23 @@ impl InnerTube {
         let is_calm = |f: &Json| f.get("fps").int().unwrap_or(30) <= 30;
         let fits = |calm: bool| h264.iter().rev().find(|(h, _, f)| *h <= max_height && (!calm || is_calm(f)));
         let chosen = fits(true).or_else(|| fits(false)).or_else(|| h264.first())?;
-        let f = &chosen.2;
+        let mut picked = Self::video_stream_from_format(response, client, video_id, chosen.0, chosen.2)?;
+        // one stream per lower height, sharpest first, preferring 30 fps and then the highest bitrate
+        let mut heights: Vec<u32> = h264.iter().map(|(h, _, _)| *h).filter(|h| *h < picked.height).collect();
+        heights.dedup();
+        for h in heights.into_iter().rev() {
+            let at_height = || h264.iter().rev().filter(move |(fh, _, _)| *fh == h);
+            let best = at_height().find(|(_, _, f)| is_calm(f)).or_else(|| at_height().next());
+            if let Some(lower) = best.and_then(|(fh, _, f)| Self::video_stream_from_format(response, client, video_id, *fh, f)) {
+                picked.lower.push(lower);
+            }
+        }
+        Some(picked)
+    }
+
+    fn video_stream_from_format(response: &Json, client: &YouTubeClient, video_id: &str, height: u32, f: &Json) -> Option<VideoStreamInfo> {
         let url = f.get("url").string()?;
         let width = f.get("width").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-        let height = chosen.0;
         let fps = f.get("fps").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(30);
         let range = |name: &str| -> Option<(u64, u64)> {
             let obj = f.get(name);
@@ -1454,6 +1467,7 @@ impl InnerTube {
             index_range: range("indexRange"),
             content_length: f.get("contentLength").int().and_then(|v| u64::try_from(v).ok()),
             duration,
+            lower: Vec::new(),
         })
     }
 
@@ -1889,6 +1903,25 @@ pub(super) fn split_artists(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_sharpest_stream_under_the_cap_and_keeps_one_per_lower_height() {
+        let format = |h: u32, br: u32, fps: u32| {
+            format!(
+                r#"{{"mimeType":"video/mp4; codecs=\"avc1.4d401f\"","url":"https://v/{h}-{br}-{fps}","height":{h},"width":{w},"bitrate":{br},"fps":{fps},"initRange":{{"start":"0","end":"700"}},"indexRange":{{"start":"701","end":"1500"}}}}"#,
+                w = h * 16 / 9
+            )
+        };
+        let formats = [format(1080, 9, 30), format(720, 5, 30), format(480, 2, 30), format(480, 3, 60), format(360, 1, 30), format(144, 1, 30)].join(",");
+        let response = Json::from_str(&format!(r#"{{"streamingData":{{"adaptiveFormats":[{formats}]}}}}"#)).unwrap();
+        let innertube = InnerTube::new();
+        let picked = innertube.pick_video_stream(&response, &YouTubeClient::VISION_OS, "v", 720).unwrap();
+        assert_eq!(picked.height, 720);
+        let lower: Vec<(u32, &str)> = picked.lower.iter().map(|s| (s.height, s.url.as_str())).collect();
+        // the 30 fps 480p wins over the 60 fps one even with a lower bitrate
+        assert_eq!(lower, vec![(480, "https://v/480-2-30"), (360, "https://v/360-1-30")]);
+        assert!(picked.lower.iter().all(|s| s.lower.is_empty()));
+    }
 
     // a real song's link before and after playback starts fresh, the second asked anew and served over the new connections
     #[tokio::test]
