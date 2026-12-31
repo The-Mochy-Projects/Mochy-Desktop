@@ -31,6 +31,7 @@ pub struct InnerTube {
 const NOT_THE_SONG: &[&str] = &[
     "trailer", "teaser", "preview", "highlight medley", "behind", "making", "reaction", "dance practice", "practice", "choreography",
     "fancam", "focus", "concept film", "comeback show", "showcase", "interview", "episode", "vlog", "challenge", "cover", "shorts", "mmd", "fan made", "fanmade", "amv", "fmv", "edit audio", "sped up", "slowed", "8d audio", "nightcore",
+    "original song", "원곡", "covered by", "remake", "리메이크", "cheering guide", "응원법", "fan chant", "fanchant",
 ];
 
 // words in a title that mark a stage or a live show, the only kind of someone else's upload that's taken
