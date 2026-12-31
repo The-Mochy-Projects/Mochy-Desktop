@@ -71,6 +71,7 @@ enum Act {
     PlayFrom,
     RemoveDownload,
     FindLyrics,
+    PlayAt,
 }
 
 // one card or row, what it does, its icon and its words
@@ -94,6 +95,7 @@ pub(super) enum Page {
     Speed,
     Translation,
     PlayFrom,
+    PlayAt,
     // the app's own pages, for looks whose rail is away
     Pages,
     // the order of one of the lists
@@ -174,7 +176,7 @@ impl SheetState {
         match self.page {
             Page::AboutSource => self.page = Page::AboutSong,
             Page::AboutSong | Page::StreamInfo => self.page = Page::SongDetails,
-            Page::SongDetails | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation | Page::PlayFrom if self.return_to_actions => self.page = Page::Actions,
+            Page::SongDetails | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation | Page::PlayFrom | Page::PlayAt if self.return_to_actions => self.page = Page::Actions,
             Page::Playlists | Page::Delete => self.page = Page::Actions,
             _ => self.open = false,
         }
@@ -287,7 +289,7 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
             let from_player = shell.sheet.anchor == id("fp-more");
             let mut groups = vec![
                 vec![Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist"), Item(Act::Share, "share", "Share"), Item(Act::ViewAlbum, "album", "View album"), Item(Act::ViewArtist, "artist", "View artist")],
-                vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::AddToQueue, "queueMusic", "Add to queue")],
+                vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::AddToQueue, "queueMusic", "Add to queue"), Item(Act::PlayAt, "clock", "Play at a time")],
             ];
             if from_player {
                 let mut themed = Vec::new();
@@ -449,6 +451,11 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
             }
         }
         Page::SleepTimer => super::sleep_timer::clicks(shell, ui),
+        Page::PlayAt => {
+            if let Target::Song { song, .. } = target {
+                super::play_at::clicks(shell, ui, &song);
+            }
+        }
         Page::Output => super::play_on::clicks(shell, ui),
         Page::PlayFrom => super::play_from::clicks(shell, ui),
         Page::Repeat | Page::Speed | Page::Translation => playback_option_clicks(shell, ui),
@@ -470,6 +477,7 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         Act::Speed => Some(Page::Speed),
         Act::Translation => Some(Page::Translation),
         Act::PlayFrom => Some(Page::PlayFrom),
+        Act::PlayAt => Some(Page::PlayAt),
         _ => None,
     };
     if let Some(page) = next_page {
@@ -805,7 +813,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         Page::Pages => super::pages_menu::WIDTH,
         Page::Sort(_) => super::sort_menu::WIDTH,
         Page::Profile => super::profile_menu::WIDTH,
-        Page::SongDetails | Page::AboutSource | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation | Page::PlayFrom => 320.0,
+        Page::SongDetails | Page::AboutSource | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation | Page::PlayFrom | Page::PlayAt => 320.0,
         Page::AboutSong | Page::StreamInfo => 360.0,
     }
     .min((w - 32.0).max(260.0));
@@ -821,6 +829,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
             _ => (Vec::new(), 120.0),
         },
         Page::SleepTimer => super::sleep_timer::build(shell, ui, show_back),
+        Page::PlayAt => match &target {
+            Some(Target::Song { song, .. }) => super::play_at::build(shell, ui, song),
+            _ => (Vec::new(), 120.0),
+        },
         Page::Output => super::play_on::build(shell, ui, show_back),
         Page::PlayFrom => super::play_from::build(shell, ui, width),
         Page::Repeat | Page::Speed | Page::Translation => playback_options(shell, ui, page),
