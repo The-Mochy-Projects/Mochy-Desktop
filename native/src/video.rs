@@ -10,7 +10,7 @@ use rust_h264::nal::parse_avcc_config;
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1271,9 +1271,9 @@ pub struct YoutubeVideoPlayer {
     song_id: String,
     video_id: String,
     // seconds the video's picture runs ahead of the song, added to the song position
-    offset_ms: AtomicI64,
+    offsets: Mutex<Vec<(f64, f64)>>,
     // set once the sound has been matched, or found not to match
-    lined_up: AtomicBool,
+    lined_up: AtomicU8,
     started: Instant,
     width: u32,
     height: u32,
@@ -1327,8 +1327,8 @@ impl YoutubeVideoPlayer {
         Self {
             song_id,
             video_id,
-            offset_ms: AtomicI64::new(0),
-            lined_up: AtomicBool::new(false),
+            offsets: Mutex::new(Vec::new()),
+            lined_up: AtomicU8::new(WAITING),
             started: Instant::now(),
             width: side,
             height: side,
@@ -1356,18 +1356,24 @@ impl YoutubeVideoPlayer {
         &self.video_id
     }
 
-    // moves the picture by seconds against the song, positive when the video has an intro, and lets it
-    // show; none leaves it where it is
-    pub fn set_offset(&self, seconds: Option<f64>) {
-        if let Some(seconds) = seconds {
-            self.offset_ms.store((seconds * 1000.0).round() as i64, Ordering::Relaxed);
+    // moves the picture against the song, by (song second, seconds ahead) points that each hold until
+    // the next, and lets it show; none means its sound doesn't match the song, which is usually a
+    // trailer or some other video under the same name, so the cover stays up
+    pub fn set_offsets(&self, offsets: Option<Vec<(f64, f64)>>) {
+        let matched = offsets.is_some();
+        if let (Some(points), Ok(mut slot)) = (offsets, self.offsets.lock()) {
+            *slot = points;
         }
-        self.lined_up.store(true, Ordering::Relaxed);
+        self.lined_up.store(if matched { LINED_UP } else { NOT_THE_SONG }, Ordering::Relaxed);
     }
 
-    // the picture shows once it has been lined up with the song, or after a while regardless
+    // the picture shows once it has been lined up with the song, or after a while if no answer came
     fn ready_to_show(&self) -> bool {
-        self.lined_up.load(Ordering::Relaxed) || self.started.elapsed() >= SYNC_WAIT_MAX
+        match self.lined_up.load(Ordering::Relaxed) {
+            LINED_UP => true,
+            NOT_THE_SONG => false,
+            _ => self.started.elapsed() >= SYNC_WAIT_MAX,
+        }
     }
 
     pub fn set_visible(&self, on: bool) {
@@ -1378,7 +1384,8 @@ impl YoutubeVideoPlayer {
     }
 
     pub fn sync_clock(&self, seconds: f64, paused: bool) {
-        let video_ms = (seconds * 1000.0) as i64 + self.offset_ms.load(Ordering::Relaxed);
+        let offset = self.offsets.lock().map_or(0.0, |points| crate::video_sync::offset_at(&points, seconds));
+        let video_ms = ((seconds + offset) * 1000.0) as i64;
         self.clock_ms.store(video_ms.max(0) as u64, Ordering::Relaxed);
         self.paused.store(paused, Ordering::Relaxed);
     }
@@ -1932,7 +1939,11 @@ fn segments_to_prefetch(queued: &[usize], current: usize, depth: usize, sizes: &
 const VIDEO_SIDE_HQ: u32 = 1080;
 
 // the longest the cover stays up waiting for the video to be lined up with the song
-const SYNC_WAIT_MAX: Duration = Duration::from_secs(30);
+const SYNC_WAIT_MAX: Duration = Duration::from_secs(60);
+// where lining the video up with the song stands
+const WAITING: u8 = 0;
+const LINED_UP: u8 = 1;
+const NOT_THE_SONG: u8 = 2;
 
 // share of the video's own time the decoder may spend decoding and converting before it counts as falling behind
 const DECODE_BUDGET_SHARE: f64 = 0.85;

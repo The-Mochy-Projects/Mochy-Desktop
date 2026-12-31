@@ -1,5 +1,5 @@
-// lines a music video up with the album audio. the video's own sound and the song are decoded
-// for their first stretch, turned into onset envelopes (how much the sound rises from one moment
+// lines a music video up with the album audio. the video's own sound and the song are decoded,
+// turned into onset envelopes (how much the sound rises from one moment
 // to the next) and slid past each other; where they agree best is how far the video runs ahead,
 // such as a spoken intro before the song starts. a weak or ambiguous match gives no offset, so the
 // video is never moved further out of step than it would be without this
@@ -25,9 +25,8 @@ const BAND_LOW_HZ: f32 = 80.0;
 const BAND_HIGH_HZ: f32 = 10_000.0;
 // how far back, in envelope samples, a band's level is compared against
 const CONTRAST_FRAMES: usize = ENV_HZ;
-// how much of the song and of the video's sound are compared
+// how much of the song's start is matched for the opening offset
 const SONG_SECS: f64 = 50.0;
-const VIDEO_SECS: f64 = 110.0;
 // the furthest the video may run behind or ahead of the song
 const MAX_BEHIND_SECS: f64 = 15.0;
 const MAX_AHEAD_SECS: f64 = 60.0;
@@ -39,19 +38,32 @@ const MIN_SCORE: f32 = 0.3;
 const MIN_LEAD: f32 = 0.1;
 // bytes fetched per second of audio, generous for the 160 kbps streams youtube serves
 const BYTES_PER_SEC: f64 = 24_000.0;
+// the whole of both is fetched, so a cut in the middle of the video can be found too
+const WHOLE_SECS: f64 = 600.0;
+// after the start, the song is matched again in windows this long, this far apart
+const WINDOW_SECS: f64 = 12.0;
+const STEP_SECS: f64 = 4.0;
+// how far a window's match may move from the offset so far: back a little, forward a lot, since a
+// scene cut into the video pushes the song later in it
+const DRIFT_BACK_SECS: f64 = 15.0;
+const DRIFT_AHEAD_SECS: f64 = 60.0;
+// a new offset counts once windows in a row agree on it
+const AGREE_WINDOWS: usize = 2;
 
-// how many seconds the video's picture runs ahead of the song (positive when the video has an
-// intro), or none when the two can't be matched with confidence
-pub(crate) async fn music_video_offset(innertube: &InnerTube, song_id: &str, video_id: &str) -> Option<f64> {
+// how many seconds the video's picture runs ahead of the song through the song: a list of (song
+// second, offset) points, each holding until the next. a video with a scene or a pause cut into the
+// middle of the song gets a second point where it resumes, so the picture skips the part that
+// isn't the song. none when the two can't be matched with confidence
+pub(crate) async fn music_video_offsets(innertube: &InnerTube, song_id: &str, video_id: &str) -> Option<Vec<(f64, f64)>> {
     if song_id == video_id {
         return None;
     }
-    let (song, video) = tokio::join!(fetch_start(innertube, song_id, SONG_SECS), fetch_start(innertube, video_id, VIDEO_SECS));
+    let (song, video) = tokio::join!(fetch_start(innertube, song_id, WHOLE_SECS), fetch_start(innertube, video_id, WHOLE_SECS));
     let (song, video) = (song?, video?);
     tokio::task::spawn_blocking(move || {
-        let song = onset_envelope(&decode_mono(&song, SONG_SECS)?);
-        let video = onset_envelope(&decode_mono(&video, VIDEO_SECS)?);
-        best_offset(&song, &video)
+        let song = onset_envelope(&decode_mono(&song, WHOLE_SECS)?);
+        let video = onset_envelope(&decode_mono(&video, WHOLE_SECS)?);
+        offset_map(&song, &video)
     })
     .await
     .ok()
@@ -200,6 +212,93 @@ fn normalise(env: &mut [f32]) {
     }
 }
 
+// the opening offset from the first stretch of the song, then windows along the rest of it, moving to
+// a new offset where enough of them agree that the video has jumped
+fn offset_map(song: &[f32], video: &[f32]) -> Option<Vec<(f64, f64)>> {
+    let head = song.len().min((SONG_SECS * ENV_HZ as f64) as usize * BANDS);
+    let first = best_offset(&song[..head], video)?;
+    let mut points = vec![(0.0, first)];
+    let frames = song.len() / BANDS;
+    let (window, step) = ((WINDOW_SECS * ENV_HZ as f64) as usize, (STEP_SECS * ENV_HZ as f64) as usize);
+    let mut current = first;
+    // a different offset seen in the last windows, and where it was first seen
+    let mut pending: Option<(f64, usize, usize)> = None;
+    let mut start = step;
+    while start + window <= frames {
+        let found = window_offset(song, video, start, window, current);
+        match found {
+            Some(offset) if (offset - current).abs() > 0.3 => {
+                let (seen, count, from) = match pending {
+                    Some((p, count, from)) if (p - offset).abs() <= 0.3 => (p, count + 1, from),
+                    _ => (offset, 1, start),
+                };
+                if count >= AGREE_WINDOWS {
+                    let at = cut_point(song, video, from.saturating_sub(step), from + window, current, seen);
+                    points.push((at as f64 / ENV_HZ as f64, seen));
+                    current = seen;
+                    pending = None;
+                } else {
+                    pending = Some((seen, count, from));
+                }
+            }
+            Some(_) => pending = None,
+            None => {}
+        }
+        start += step;
+    }
+    Some(points)
+}
+
+// the offset one window of the song matches best, near the current one, when it clearly wins
+fn window_offset(song: &[f32], video: &[f32], start: usize, len: usize, current: f64) -> Option<f64> {
+    let video_frames = video.len() / BANDS;
+    let a = &song[start * BANDS..(start + len) * BANDS];
+    let centre = (current * ENV_HZ as f64).round() as i64;
+    let (low, high) = (centre - (DRIFT_BACK_SECS * ENV_HZ as f64) as i64, centre + (DRIFT_AHEAD_SECS * ENV_HZ as f64) as i64);
+    let scores: Vec<(i64, f32)> = (low..=high)
+        .filter_map(|lag| {
+            let at = start as i64 + lag;
+            if at < 0 || at as usize + len > video_frames {
+                return None;
+            }
+            let b = &video[at as usize * BANDS..(at as usize + len) * BANDS];
+            Some((lag, a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() / a.len() as f32))
+        })
+        .collect();
+    let &(lag, best) = scores.iter().max_by(|x, y| x.1.total_cmp(&y.1))?;
+    let runner_up = scores.iter().filter(|(l, _)| (l - lag).abs() > ENV_HZ as i64 / 2).map(|(_, s)| *s).fold(f32::MIN, f32::max);
+    (best >= MIN_SCORE && best - runner_up >= MIN_LEAD).then_some(lag as f64 / ENV_HZ as f64)
+}
+
+// where between from and to the song stops matching the video at the old offset and starts matching
+// it at the new one, judged in short stretches
+fn cut_point(song: &[f32], video: &[f32], from: usize, to: usize, old: f64, new: f64) -> usize {
+    let short = ENV_HZ * 2;
+    let video_frames = video.len() / BANDS;
+    let score = |start: usize, offset: f64| -> f32 {
+        let at = start as i64 + (offset * ENV_HZ as f64).round() as i64;
+        if at < 0 || at as usize + short > video_frames || start + short > song.len() / BANDS {
+            return f32::MIN;
+        }
+        let a = &song[start * BANDS..(start + short) * BANDS];
+        let b = &video[at as usize * BANDS..(at as usize + short) * BANDS];
+        a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>()
+    };
+    let mut t = from;
+    while t + short <= to {
+        if score(t, new) > score(t, old) {
+            return t;
+        }
+        t += ENV_HZ / 4;
+    }
+    to.saturating_sub(short)
+}
+
+// the offset in force at a second of the song
+pub(crate) fn offset_at(points: &[(f64, f64)], seconds: f64) -> f64 {
+    points.iter().take_while(|(at, _)| *at <= seconds).last().or(points.first()).map_or(0.0, |(_, offset)| *offset)
+}
+
 // how many seconds the video envelope runs ahead of the song envelope, when one lag clearly wins
 fn best_offset(song: &[f32], video: &[f32]) -> Option<f64> {
     let behind = (MAX_BEHIND_SECS * ENV_HZ as f64) as i64;
@@ -243,6 +342,8 @@ fn best_offset(song: &[f32], video: &[f32]) -> Option<f64> {
 mod tests {
     use super::*;
 
+    const VIDEO_SECS: f64 = 110.0;
+
     // a kick on every half second, the same all through, with short tones of changing pitch on top
     fn beat_with_melody(rate: usize, secs: f64, lead_in: f64) -> Mono {
         let mut samples = vec![0.0f32; (secs * rate as f64) as usize];
@@ -269,6 +370,27 @@ mod tests {
             t += 0.5;
         }
         Mono { samples, rate }
+    }
+
+    #[test]
+    fn a_scene_cut_into_the_video_moves_the_offset_where_the_song_resumes() {
+        // the video has a 7 s intro, then 15 s of something else cut in at 60 s of the song
+        let song = beat_with_melody(48_000, 150.0, 0.0);
+        let mut video = beat_with_melody(48_000, 7.0, 0.0);
+        video.samples.iter_mut().for_each(|s| *s = 0.0);
+        let rate = song.rate;
+        video.samples.extend_from_slice(&song.samples[..60 * rate]);
+        let mut seed = 3u32;
+        video.samples.extend((0..15 * rate).map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) as f32 / 32_768.0 - 1.0) * 0.2
+        }));
+        video.samples.extend_from_slice(&song.samples[60 * rate..]);
+        let points = offset_map(&onset_envelope(&song), &onset_envelope(&video)).expect("a clear match");
+        assert!((offset_at(&points, 30.0) - 7.0).abs() < 0.05, "{points:?}");
+        assert!((offset_at(&points, 100.0) - 22.0).abs() < 0.05, "{points:?}");
+        let cut = points.iter().find(|(_, o)| (o - 22.0).abs() < 0.05).unwrap().0;
+        assert!((cut - 60.0).abs() < 1.5, "cut found at {cut}");
     }
 
     #[test]

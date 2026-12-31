@@ -911,9 +911,9 @@ impl Shell {
                 }
             }
             Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
-            Reply::VideoOffset { song_id, video_id, seconds } => {
+            Reply::VideoOffset { song_id, video_id, offsets } => {
                 if let Some(yt) = self.yt_video.as_ref().filter(|v| v.song_id() == song_id && v.video_id() == video_id) {
-                    yt.set_offset(seconds);
+                    yt.set_offsets(offsets);
                 }
             }
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {

@@ -165,7 +165,8 @@ pub enum Reply {
     VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
     // how many seconds the music video runs ahead of the song, once its sound has been matched up
     // none when the two couldn't be matched, and the video plays as it is
-    VideoOffset { song_id: String, video_id: String, seconds: Option<f64> },
+    // (song second, seconds ahead) points through the song, none when the video's sound doesn't match
+    VideoOffset { song_id: String, video_id: String, offsets: Option<Vec<(f64, f64)>> },
     LocalTracks { tracks: Vec<mochy_core::local::LocalTrack>, scanning: bool },
 }
 
@@ -1458,16 +1459,16 @@ impl Backend {
                                             // connection with the two this downloads; a video that is the song itself is
                                             // already in step
                                             let found = if sid == video_id {
-                                                None
+                                                Some(vec![(0.0, 0.0)])
                                             } else {
                                                 tokio::time::sleep(SYNC_AFTER).await;
-                                                crate::video_sync::music_video_offset(&it, &sid, &video_id).await
+                                                crate::video_sync::music_video_offsets(&it, &sid, &video_id).await
                                             };
-                                            match found {
-                                                Some(seconds) => eprintln!("Music video {video_id} lined up with the song, {seconds:+.2}s."),
-                                                None => eprintln!("Music video {video_id} couldn't be lined up with the song, left as it is."),
+                                            match &found {
+                                                Some(points) => eprintln!("Music video {video_id} lined up with the song: {points:?}"),
+                                                None => eprintln!("Music video {video_id} doesn't match the song, the cover stays up."),
                                             }
-                                            if out.send(Reply::VideoOffset { song_id: sid, video_id, seconds: found }).is_ok() {
+                                            if out.send(Reply::VideoOffset { song_id: sid, video_id, offsets: found }).is_ok() {
                                                 wk();
                                             }
                                         });
