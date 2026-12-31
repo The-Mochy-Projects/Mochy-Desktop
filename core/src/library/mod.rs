@@ -366,6 +366,9 @@ struct StoreData {
     // per-song lyrics timing offsets in milliseconds, positive advances lyrics earlier
     #[serde(default)]
     lyrics_offsets: HashMap<String, i32>,
+    // per-song lyrics source the listener picked by hand, used again whenever the song plays
+    #[serde(default)]
+    lyrics_sources: HashMap<String, crate::lyrics::models::LyricsProvider>,
     // keeps top-level fields from other builds intact when saving the shared file
     #[serde(flatten)]
     extra: HashMap<String, serde_json::Value>,
@@ -418,6 +421,8 @@ pub struct LibrarySnapshot {
     // every minute listened so far, across all songs
     #[serde(default)]
     pub listened_minutes: i64,
+    #[serde(default)]
+    pub lyrics_sources: HashMap<String, crate::lyrics::models::LyricsProvider>,
 }
 
 pub struct Library {
@@ -1473,7 +1478,25 @@ impl Library {
             lyrics_offsets: store.lyrics_offsets.clone(),
             plays: store.songs.values().filter(|s| s.play_count > 0).map(|s| (s.id.clone(), s.play_count as u32)).collect(),
             listened_minutes: ever_ms / 60_000,
+            lyrics_sources: store.lyrics_sources.clone(),
         }
+    }
+
+    // the lyrics source picked by hand for a song, if there is one
+    pub async fn lyrics_source(&self, song_id: &str) -> Option<crate::lyrics::models::LyricsProvider> {
+        self.data.read().await.lyrics_sources.get(song_id).copied()
+    }
+
+    // remembers the lyrics source picked by hand for a song, or forgets it when back on auto
+    pub async fn set_lyrics_source(&self, song_id: &str, source: Option<crate::lyrics::models::LyricsProvider>) -> Result<(), String> {
+        let mut current = self.data.write().await;
+        let mut store = current.clone();
+        match source {
+            Some(p) => store.lyrics_sources.insert(song_id.to_string(), p),
+            None => store.lyrics_sources.remove(song_id),
+        };
+        self.commit(&mut current, store)?;
+        Ok(())
     }
 
     // saves or clears a per-song lyrics timing offset in milliseconds

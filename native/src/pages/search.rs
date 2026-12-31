@@ -1187,6 +1187,7 @@ mod tests {
             lyrics_offsets: std::collections::HashMap::new(),
             plays: std::collections::HashMap::new(),
             listened_minutes: 0,
+            lyrics_sources: std::collections::HashMap::new(),
         }
     }
 

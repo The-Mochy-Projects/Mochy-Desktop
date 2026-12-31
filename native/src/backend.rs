@@ -637,13 +637,47 @@ impl Backend {
                                 }
                                 Request::Lyrics(song, pick) => {
                                     let song_id = song.id.clone();
+                                    // a source picked by hand is kept for the song, so it doesn't have to be picked
+                                    // again every time the song plays, and going back to auto forgets it
+                                    match pick {
+                                        LyricsPick::Provider(p) => library.set_lyrics_source(&song_id, Some(p)).await?,
+                                        LyricsPick::Auto => library.set_lyrics_source(&song_id, None).await?,
+                                        LyricsPick::Usual => {}
+                                    }
+                                    let asked = pick;
+                                    let pick = match pick {
+                                        LyricsPick::Usual if downloads.manual_lyrics(&song).is_none() && downloads.lyrics(&song).is_none() => {
+                                            library.lyrics_source(&song_id).await.map_or(LyricsPick::Usual, LyricsPick::Provider)
+                                        }
+                                        other => other,
+                                    };
+                                    // a remembered source is only used when what it has still fits the song, otherwise the
+                                    // usual pick runs as if nothing was remembered
+                                    let mut fitted = None;
+                                    let pick = match (asked, pick) {
+                                        (LyricsPick::Usual, LyricsPick::Provider(p)) if lyrics.scanned(&song_id, p).await.is_none() => {
+                                            let query = LyricsQuery::from_song(&song, None, None);
+                                            let found = lyrics.all_candidates(query.clone(), &[p]).await;
+                                            match mochy_core::lyrics::service::LyricsService::pick_best(&found, &query, 1, true) {
+                                                Some(fits) => {
+                                                    fitted = Some(fits.lyrics);
+                                                    LyricsPick::Provider(p)
+                                                }
+                                                None => LyricsPick::Usual,
+                                            }
+                                        }
+                                        (_, pick) => pick,
+                                    };
                                     let query = LyricsQuery::from_song(&song, None, None);
                                     let saved = (pick == LyricsPick::Usual).then(|| downloads.manual_lyrics(&song).or_else(|| downloads.lyrics(&song))).flatten();
                                     let (mut best, mut picked) = match pick {
                                         LyricsPick::Provider(p) => {
-                                            let found = match lyrics.scanned(&song_id, p).await {
+                                            let found = match fitted.take() {
                                                 Some(found) => Some(found),
-                                                None => lyrics.all_candidates(query, &[p]).await.into_iter().next().map(|c| c.lyrics),
+                                                None => match lyrics.scanned(&song_id, p).await {
+                                                    Some(found) => Some(found),
+                                                    None => lyrics.all_candidates(query, &[p]).await.into_iter().next().map(|c| c.lyrics),
+                                                },
                                             };
                                             if let Some(l) = found.clone() {
                                                 lyrics.choose(l, &song_id).await;
