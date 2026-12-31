@@ -1422,9 +1422,18 @@ fn run_yt_video(
     let Some(http) = yt_http_client() else { return };
     let stream = Arc::new(stream);
 
-    let Some(init_bytes) = rt.block_on(fetch_yt_range(http, &stream, init_r.0, init_r.1)) else { return };
+    // the header and the segment index sit next to each other at the start of the file, so one
+    // download fetches both instead of waiting on two in a row
+    let (init_bytes, idx_bytes) = if idx_r.0 == init_r.1 + 1 {
+        let Some(head) = rt.block_on(fetch_yt_head(http, &stream, init_r.0, idx_r.1)) else { return };
+        let split = ((init_r.1 - init_r.0 + 1) as usize).min(head.len());
+        (head[..split].to_vec(), head[split..].to_vec())
+    } else {
+        let Some(init_bytes) = rt.block_on(fetch_yt_head(http, &stream, init_r.0, init_r.1)) else { return };
+        let Some(idx_bytes) = rt.block_on(fetch_yt_head(http, &stream, idx_r.0, idx_r.1)) else { return };
+        (init_bytes, idx_bytes)
+    };
     let Some(init) = parse_moov_init(&init_bytes) else { return };
-    let Some(idx_bytes) = rt.block_on(fetch_yt_range(http, &stream, idx_r.0, idx_r.1)) else { return };
     let Some(segments) = parse_sidx(&idx_bytes, idx_r.1) else { return };
     let frame_bytes = (width * height * 4) as usize;
     let mut decoder: Option<H264Decoder> = None;
@@ -1781,6 +1790,21 @@ async fn fetch_yt_range(http: &reqwest::Client, stream: &VideoStreamInfo, start:
         return None;
     }
     resp.bytes().await.ok().map(|b| b.to_vec())
+}
+
+// how many times the file's header is asked for before the video gives up for this song
+const HEADER_TRIES: u32 = 3;
+
+// the header that everything after it needs, asked for again after a dropped answer or a refusal; a
+// single failure here used to leave the cover up for the whole song
+async fn fetch_yt_head(http: &reqwest::Client, stream: &VideoStreamInfo, start: u64, end: u64) -> Option<Vec<u8>> {
+    for attempt in 1..=HEADER_TRIES {
+        if let Some(bytes) = fetch_yt_range(http, stream, start, end).await.filter(|b| !b.is_empty()) {
+            return Some(bytes);
+        }
+        tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+    }
+    None
 }
 
 #[cfg(test)]
