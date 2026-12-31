@@ -27,6 +27,12 @@ pub struct InnerTube {
     proxy_port: RwLock<u16>,
 }
 
+// words in a video's title that mark it as something other than the song itself
+const NOT_THE_SONG: &[&str] = &[
+    "trailer", "teaser", "preview", "highlight medley", "behind", "making", "reaction", "dance practice", "practice", "choreography",
+    "fancam", "focus", "concept film", "comeback show", "showcase", "interview", "episode", "vlog", "challenge", "cover", "shorts",
+];
+
 impl InnerTube {
     pub fn new() -> Arc<Self> {
         let http = Client::builder()
@@ -1359,10 +1365,16 @@ impl InnerTube {
         let found = self.search(&format!("{} {}", song.title, artist), "videos").await.ok()?;
         let want_title = fold_match(&song.title);
         let want_artists: Vec<String> = split_artists(&artist);
+        // a trailer, teaser or the like shares the song's title but isn't the song, unless the song's own title says so
+        let song_lower = song.title.to_lowercase();
+        let is_extra = |title: &str| {
+            let lower = title.to_lowercase();
+            NOT_THE_SONG.iter().any(|word| lower.contains(word) && !song_lower.contains(word))
+        };
         let matches_song = |cand: &SongItem| {
             let ct = fold_match(&cand.title);
             let title_ok = !want_title.is_empty() && !ct.is_empty() && (ct.contains(&want_title) || want_title.contains(&ct));
-            if !title_ok {
+            if !title_ok || is_extra(&cand.title) {
                 return false;
             }
             let cand_artists: Vec<String> = cand.artists.iter().flat_map(|a| split_artists(&a.name)).collect();
