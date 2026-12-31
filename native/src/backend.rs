@@ -107,8 +107,8 @@ pub struct StorageStats {
     pub covers_bytes: u64,
 }
 
-// how long after a music video starts its sound is matched against the song
-const SYNC_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
+// how long to wait before asking once more for a music video's stream that was refused
+const VIDEO_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub enum Reply {
     // the queue, song and second left playing last time, sent once at startup
@@ -162,7 +162,8 @@ pub enum Reply {
     McpStatus(mochy_core::mcp::McpStatus),
     ArtistClip { id: String, clip: Option<PathBuf> },
     SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
-    VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
+    // found says whether the song has a music video at all, so a stream that couldn't be had reads apart
+    VideoStream { song_id: String, found: bool, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
     // how many seconds the music video runs ahead of the song, once its sound has been matched up
     // none when the two couldn't be matched, and the video plays as it is
     // (song second, seconds ahead) points through the song, none when the video's sound doesn't match
@@ -759,6 +760,7 @@ impl Backend {
                                     let song_id = song.id.clone();
                                     let pick = picks.lock().ok().and_then(|picks| picks.get(&song_id).cloned());
                                     if let Some(playable) = downloads.playable(&song).filter(|_| pick.is_none()) {
+                                        crate::video_sync::remember_audio(&song_id, &playable.buffer, playable.duration);
                                         return Ok(Some(Reply::Stream { song_id, handoff, result: Ok(playable) }));
                                     }
                                     if song.source.as_deref() == Some(downloads::SOURCE) {
@@ -784,7 +786,11 @@ impl Backend {
                                                     }
                                                     Ok(start_module_stream(&innertube, &song.id, found))
                                                 }
-                                                Ok(Audio::YouTube(id, info)) => Ok(start_youtube_stream(&innertube, id, info, &wish)),
+                                                Ok(Audio::YouTube(id, info)) => {
+                                                    let playable = start_youtube_stream(&innertube, id, info, &wish);
+                                                    crate::video_sync::remember_audio(&song.id, &playable.buffer, playable.duration);
+                                                    Ok(playable)
+                                                }
                                                 Err(reason) => Err(reason),
                                             }
                                         }
@@ -1446,34 +1452,71 @@ impl Backend {
                                 }
                                 Request::VideoStream { song, high_quality } => {
                                     let song_id = song.id.clone();
-                                    let stream = match innertube.find_music_video_id(&song).await {
-                                        Some(vid) => innertube.video_stream(&vid, high_quality).await.ok(),
-                                        None => None,
-                                    };
-                                    // match the video's sound against the song in the background; the cover stays up
-                                    // until the answer is in, so the picture first shows already in step
-                                    if let Some(video_id) = stream.as_ref().map(|s| s.video_id.clone()) {
-                                        let (it, out, wk, sid) = (innertube.clone(), outgoing.clone(), wake.clone(), song_id.clone());
+                                    let dir = library.data_dir();
+                                    // which video goes with a song is asked every time: youtube's answer changes, and a
+                                    // stage one time and the music video the next is part of the fun
+                                    let found_id = innertube.find_music_video_id(&song).await;
+                                    // lining the video's sound up with the song starts right away, beside fetching
+                                    // the picture; the cover stays up until the first answer is in, so the picture
+                                    // first shows already in step
+                                    if let Some(video_id) = found_id.clone() {
+                                        let (it, out, wk, sid, dir) = (innertube.clone(), outgoing.clone(), wake.clone(), song_id.clone(), dir.clone());
                                         tokio::spawn(async move {
-                                            // waits for the song to get going first, so its own stream isn't sharing the
-                                            // connection with the two this downloads; a video that is the song itself is
-                                            // already in step
-                                            let found = if sid == video_id {
-                                                Some(vec![(0.0, 0.0)])
-                                            } else {
-                                                tokio::time::sleep(SYNC_AFTER).await;
-                                                crate::video_sync::music_video_offsets(&it, &sid, &video_id).await
+                                            let send = |offsets: Option<Vec<(f64, f64)>>| {
+                                                if out.send(Reply::VideoOffset { song_id: sid.clone(), video_id: video_id.clone(), offsets }).is_ok() {
+                                                    wk();
+                                                }
                                             };
-                                            match &found {
-                                                Some(points) => eprintln!("Music video {video_id} lined up with the song: {points:?}"),
-                                                None => eprintln!("Music video {video_id} doesn't match the song, the cover stays up."),
+                                            // a video that is the song itself is already in step
+                                            if sid == video_id {
+                                                return send(Some(vec![(0.0, 0.0)]));
                                             }
-                                            if out.send(Reply::VideoOffset { song_id: sid, video_id, offsets: found }).is_ok() {
-                                                wk();
+                                            // lined up before: nothing to download
+                                            let before = crate::video_memory::lined_up(&dir, &sid, &video_id);
+                                            if let Some(line) = before.as_ref() {
+                                                send(line.offsets.clone());
+                                                if line.whole || line.offsets.is_none() {
+                                                    return;
+                                                }
+                                            }
+                                            let first = match before.and_then(|line| line.offsets) {
+                                                Some(points) => points,
+                                                None => match crate::video_sync::quick_offset(&it, &sid, &video_id).await {
+                                                    crate::video_sync::Sync::Matched(points) => points,
+                                                    crate::video_sync::Sync::NotTheSong => {
+                                                        crate::video_memory::remember_lined_up(&dir, &sid, &video_id, None, true);
+                                                        return send(None);
+                                                    }
+                                                    crate::video_sync::Sync::Unknown => return,
+                                                },
+                                            };
+                                            send(Some(first.clone()));
+                                            crate::video_memory::remember_lined_up(&dir, &sid, &video_id, Some(first.clone()), false);
+                                            // then the whole of both once, for a cut in the middle of the video
+                                            if let Some(points) = crate::video_sync::full_offsets(&it, &sid, &video_id).await {
+                                                let same = points.len() == 1 && (points[0].1 - first[0].1).abs() < 0.05;
+                                                if !same {
+                                                    send(Some(points.clone()));
+                                                }
+                                                crate::video_memory::remember_lined_up(&dir, &sid, &video_id, Some(if same { first } else { points }), true);
                                             }
                                         });
                                     }
-                                    Some(Reply::VideoStream { song_id, stream })
+                                    let found = found_id.is_some();
+                                    let stream = match found_id {
+                                        Some(vid) => {
+                                            let mut got = innertube.video_stream(&vid, high_quality).await;
+                                            // youtube sometimes holds links back for a moment after many asks, and a second try a
+                                            // few seconds on usually gets one
+                                            if got.is_err() {
+                                                tokio::time::sleep(VIDEO_RETRY_AFTER).await;
+                                                got = innertube.video_stream(&vid, high_quality).await;
+                                            }
+                                            got.ok()
+                                        }
+                                        None => None,
+                                    };
+                                    Some(Reply::VideoStream { song_id, found, stream })
                                 }
                                 Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
                                 Request::ModuleCatalog => Some(Reply::ModuleCatalog(modules::catalog(&innertube.http).await)),
@@ -2343,6 +2386,7 @@ async fn linked_or_local(link: &Arc<LinkHub>, local: &LocalMusic, song: &SongIte
         media_id: song.id.clone(),
         device: None,
     };
+    crate::video_sync::remember_audio(&song.id, &buffer, duration);
     Some(Ok(Playable { buffer, duration, loudness_db: None, meta }))
 }
 
@@ -2365,6 +2409,7 @@ async fn start_device_stream(link: &Arc<LinkHub>, device_id: &str, song: &SongIt
     };
     let buffer = StreamBuffer::new();
     tokio::spawn(download_from_device(link.clone(), device_id.to_string(), path, url, buffer.clone()));
+    crate::video_sync::remember_audio(&song.id, &buffer, duration);
     Ok(Playable { buffer, duration, loudness_db: None, meta })
 }
 
@@ -2373,6 +2418,7 @@ fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules
     let buffer = StreamBuffer::new();
     let duration = found.seconds.map(|length| length as f64);
     let meta = module_meta(song_id, &found);
+    crate::video_sync::remember_audio(song_id, &buffer, duration);
     if let Some(pieces) = found.pieces {
         tokio::spawn(download_pieces(innertube.play_http(), pieces, found.start, buffer.clone()));
         return Playable { buffer, duration, loudness_db: None, meta };
@@ -2497,7 +2543,9 @@ fn youtube_meta(song_id: &str, info: &StreamInfo) -> StreamMeta {
 // asks youtube where the song lives and starts downloading it, answering as soon as the first bytes can
 async fn start_stream(innertube: &Arc<InnerTube>, song: &SongItem, wish: &Wish) -> Result<Playable, String> {
     let (id, info) = youtube_audio(innertube, song, wish).await?;
-    Ok(start_youtube_stream(innertube, id, info, wish))
+    let playable = start_youtube_stream(innertube, id, info, wish);
+    crate::video_sync::remember_audio(&song.id, &playable.buffer, playable.duration);
+    Ok(playable)
 }
 
 fn start_youtube_stream(innertube: &Arc<InnerTube>, id: String, info: StreamInfo, wish: &Wish) -> Playable {

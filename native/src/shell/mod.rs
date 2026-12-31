@@ -243,6 +243,10 @@ pub struct Shell {
     // live youtube music video synced to the audio playhead and its eased edge colors for the player backdrop
     yt_video: Option<crate::video::YoutubeVideoPlayer>,
     pub(crate) yt_video_image: Option<crate::gfx::ImageId>,
+    // lining up can finish before the picture's stream arrives, so its answer waits here
+    early_video_offsets: Option<(String, String, Option<Vec<(f64, f64)>>)>,
+    // why the cover stays up instead of a music video, for which song, and since when, so the player can say so
+    video_note: Option<(String, VideoNote, std::time::Instant)>,
     yt_ambient: player::VideoAmbient,
     col_canvas: Option<crate::canvas::CanvasPlayer>,
     col_canvas_image: Option<crate::gfx::ImageId>,
@@ -437,6 +441,8 @@ impl Shell {
             canvas_bg: None,
             yt_video: None,
             yt_video_image: None,
+            early_video_offsets: None,
+            video_note: None,
             yt_ambient: player::VideoAmbient::default(),
             col_canvas: None,
             col_canvas_image: None,
@@ -646,16 +652,24 @@ impl Shell {
                         }
                     }
                 }
-                Reply::VideoStream { song_id, stream } => {
+                Reply::VideoStream { song_id, found, stream } => {
                     if self.current.as_ref().is_some_and(|s| s.id == song_id) && settings_prefs::yt_video_enabled(&self.settings) {
                         if let Some(old) = self.yt_video.take() {
                             old.dispose(renderer);
                             self.yt_video_image = None;
                         }
                         self.yt_ambient.reset();
+                        if stream.is_none() {
+                            let note = if found { VideoNote::CouldntLoad } else { VideoNote::NoVideo };
+                            self.video_note = Some((song_id.clone(), note, std::time::Instant::now()));
+                        }
                         if let Some(info) = stream {
                             let hq = settings_prefs::canvas_high_quality(&self.settings);
-                            self.yt_video = Some(crate::video::YoutubeVideoPlayer::start(song_id, info, hq, self.wake.clone()));
+                            let player = crate::video::YoutubeVideoPlayer::start(song_id, info, hq, self.wake.clone());
+                            if let Some((_, _, offsets)) = self.early_video_offsets.take().filter(|(s, v, _)| *s == player.song_id() && *v == player.video_id()) {
+                                player.set_offsets(offsets);
+                            }
+                            self.yt_video = Some(player);
                         }
                     }
                 }
@@ -911,11 +925,10 @@ impl Shell {
                 }
             }
             Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
-            Reply::VideoOffset { song_id, video_id, offsets } => {
-                if let Some(yt) = self.yt_video.as_ref().filter(|v| v.song_id() == song_id && v.video_id() == video_id) {
-                    yt.set_offsets(offsets);
-                }
-            }
+            Reply::VideoOffset { song_id, video_id, offsets } => match self.yt_video.as_ref().filter(|v| v.song_id() == song_id && v.video_id() == video_id) {
+                Some(yt) => yt.set_offsets(offsets),
+                None => self.early_video_offsets = Some((song_id, video_id, offsets)),
+            },
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {
                 // keep only the newest pending gpu reply of each kind while hidden
                 self.deferred.retain(|prev| std::mem::discriminant(prev) != std::mem::discriminant(&gpu));
@@ -2231,5 +2244,32 @@ impl Shell {
                 }
             }
         }
+    }
+}
+
+// why there's no music video over the cover
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum VideoNote {
+    // youtube had no video for the song
+    NoVideo,
+    // there's one, but youtube wouldn't hand out its stream just now
+    CouldntLoad,
+    // the video found doesn't sound like the song, a live cut or a remix, so it isn't shown
+    DoesntMatch,
+}
+
+impl Shell {
+    // what to say about the missing music video for the song playing, and how long ago that became known
+    pub(crate) fn video_note(&mut self) -> Option<(VideoNote, f32)> {
+        let song = self.current.as_ref()?.id.clone();
+        if !settings_prefs::yt_video_enabled(&self.settings) {
+            return None;
+        }
+        let unmatched = self.yt_video.as_ref().is_some_and(|v| v.song_id() == song && v.doesnt_match());
+        let known = self.video_note.as_ref().filter(|(s, _, _)| *s == song).map(|(_, note, _)| *note);
+        if unmatched && known != Some(VideoNote::DoesntMatch) {
+            self.video_note = Some((song.clone(), VideoNote::DoesntMatch, std::time::Instant::now()));
+        }
+        self.video_note.as_ref().filter(|(s, _, _)| *s == song).map(|(_, note, since)| (*note, since.elapsed().as_secs_f32()))
     }
 }

@@ -1367,6 +1367,11 @@ impl YoutubeVideoPlayer {
         self.lined_up.store(if matched { LINED_UP } else { NOT_THE_SONG }, Ordering::Relaxed);
     }
 
+    // its sound turned out not to be the song's, so the cover stays up for the whole song
+    pub fn doesnt_match(&self) -> bool {
+        self.lined_up.load(Ordering::Relaxed) == NOT_THE_SONG
+    }
+
     // the picture shows once it has been lined up with the song, or after a while if no answer came
     fn ready_to_show(&self) -> bool {
         match self.lined_up.load(Ordering::Relaxed) {

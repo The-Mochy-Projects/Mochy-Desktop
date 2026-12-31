@@ -7,7 +7,9 @@
 use mochy_core::youtube::innertube::InnerTube;
 use mochy_core::youtube::wish::Wish;
 use realfft::RealFftPlanner;
+use crate::audio::stream::StreamBuffer;
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::formats::probe::Hint;
@@ -27,6 +29,14 @@ const BAND_HIGH_HZ: f32 = 10_000.0;
 const CONTRAST_FRAMES: usize = ENV_HZ;
 // how much of the song's start is matched for the opening offset
 const SONG_SECS: f64 = 50.0;
+// the first, quick try: a short stretch of each, reaching intros up to about 25 s, and the longer
+// stretch of the video tried when that finds nothing
+const QUICK_SONG_SECS: f64 = 24.0;
+const QUICK_VIDEO_SECS: f64 = 50.0;
+const LONG_VIDEO_SECS: f64 = 110.0;
+// ranges are fetched in pieces this big, this many at once
+const PIECE_BYTES: u64 = 256 * 1024;
+const PIECES_AT_ONCE: usize = 6;
 // the furthest the video may run behind or ahead of the song
 const MAX_BEHIND_SECS: f64 = 15.0;
 const MAX_AHEAD_SECS: f64 = 60.0;
@@ -50,44 +60,151 @@ const DRIFT_AHEAD_SECS: f64 = 60.0;
 // a new offset counts once windows in a row agree on it
 const AGREE_WINDOWS: usize = 2;
 
-// how many seconds the video's picture runs ahead of the song through the song: a list of (song
-// second, offset) points, each holding until the next. a video with a scene or a pause cut into the
-// middle of the song gets a second point where it resumes, so the picture skips the part that
-// isn't the song. none when the two can't be matched with confidence
-pub(crate) async fn music_video_offsets(innertube: &InnerTube, song_id: &str, video_id: &str) -> Option<Vec<(f64, f64)>> {
-    if song_id == video_id {
-        return None;
+// how lining a music video up with the song came out
+pub(crate) enum Sync {
+    // (song second, seconds ahead) points, each holding until the next
+    Matched(Vec<(f64, f64)>),
+    // the video's sound isn't the song, usually a trailer or another video under the same name
+    NotTheSong,
+    // the sound couldn't be fetched or read, so nothing is known
+    Unknown,
+}
+
+// a fast first answer from the start of both: the first stretch of the song against the first stretch
+// of the video, small enough to fetch in a moment. a long intro that the short stretch can't reach is
+// tried once more with longer ones
+pub(crate) async fn quick_offset(innertube: &InnerTube, song_id: &str, video_id: &str) -> Sync {
+    for (song_secs, video_secs) in [(QUICK_SONG_SECS, QUICK_VIDEO_SECS), (SONG_SECS, LONG_VIDEO_SECS)] {
+        let (song, video) = tokio::join!(song_start(innertube, song_id, song_secs), fetch_start(innertube, video_id, video_secs));
+        let (Some(song), Some(video)) = (song, video) else {
+            return Sync::Unknown;
+        };
+        let found = tokio::task::spawn_blocking(move || {
+            let song = onset_envelope(&decode_mono(&song, song_secs)?);
+            let video = onset_envelope(&decode_mono(&video, video_secs)?);
+            Some(best_offset(&song, &video))
+        })
+        .await
+        .ok()
+        .flatten();
+        match found {
+            Some(Some(offset)) => return Sync::Matched(vec![(0.0, offset)]),
+            Some(None) => continue,
+            None => return Sync::Unknown,
+        }
     }
-    let (song, video) = tokio::join!(fetch_start(innertube, song_id, WHOLE_SECS), fetch_start(innertube, video_id, WHOLE_SECS));
+    Sync::NotTheSong
+}
+
+// the full answer from the whole of both: follows a scene or a pause cut into the middle of the video,
+// so the picture skips the part that isn't the song
+pub(crate) async fn full_offsets(innertube: &InnerTube, song_id: &str, video_id: &str) -> Option<Vec<(f64, f64)>> {
+    let (song, video) = tokio::join!(song_start(innertube, song_id, WHOLE_SECS), fetch_start(innertube, video_id, WHOLE_SECS));
     let (song, video) = (song?, video?);
-    tokio::task::spawn_blocking(move || {
-        let song = onset_envelope(&decode_mono(&song, WHOLE_SECS)?);
-        let video = onset_envelope(&decode_mono(&video, WHOLE_SECS)?);
-        offset_map(&song, &video)
-    })
+    tokio::task::spawn_blocking(move || offset_map(&onset_envelope(&decode_mono(&song, WHOLE_SECS)?), &onset_envelope(&decode_mono(&video, WHOLE_SECS)?)))
     .await
     .ok()
     .flatten()
 }
 
+// the songs being played or got ready to play, so lining up compares the video with the very audio that plays
+// (a source's lossless copy, a file on this computer) instead of asking youtube for its own again, which it
+// may not hand out. weak, so a song that's gone isn't kept in memory for this
+static PLAYING: Mutex<Vec<(String, Weak<StreamBuffer>, Option<f64>)>> = Mutex::new(Vec::new());
+// how many songs back are remembered, the one playing and the few got ready after it
+const REMEMBERED: usize = 6;
+// how long the playing audio gets to come in before youtube's copy is asked for instead
+const PLAYING_WAIT: Duration = Duration::from_secs(15);
+const WHOLE_WAIT: Duration = Duration::from_secs(60);
+// a guess at a lossless stream's rate when its size isn't known yet, high so enough of it is waited for
+const UNKNOWN_BYTES_PER_SEC: f64 = 200_000.0;
+
+pub(crate) fn remember_audio(song_id: &str, buffer: &Arc<StreamBuffer>, duration: Option<f64>) {
+    let Ok(mut playing) = PLAYING.lock() else { return };
+    playing.retain(|(id, weak, _)| id != song_id && weak.strong_count() > 0);
+    playing.push((song_id.to_string(), Arc::downgrade(buffer), duration));
+    let extra = playing.len().saturating_sub(REMEMBERED);
+    playing.drain(..extra);
+}
+
+fn playing_audio(song_id: &str) -> Option<(Arc<StreamBuffer>, Option<f64>)> {
+    let playing = PLAYING.lock().ok()?;
+    playing.iter().rev().find(|(id, _, _)| id == song_id).and_then(|(_, weak, duration)| Some((weak.upgrade()?, *duration)))
+}
+
+// how long lining up waits for the song's audio to start coming, since finding it at a source can take
+// longer than finding the video
+const PLAYING_APPEARS: Duration = Duration::from_secs(8);
+
+// the song's first secs of audio: from what plays when it's here, or else youtube's copy
+async fn song_start(innertube: &InnerTube, id: &str, secs: f64) -> Option<Vec<u8>> {
+    let looking = std::time::Instant::now();
+    let mut playing = playing_audio(id);
+    while playing.is_none() && looking.elapsed() < PLAYING_APPEARS {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        playing = playing_audio(id);
+    }
+    if let Some((buffer, duration)) = playing {
+        let started = std::time::Instant::now();
+        let per_sec = match (buffer.total(), duration) {
+            (Some(total), Some(length)) if length > 1.0 => total as f64 / length,
+            _ => UNKNOWN_BYTES_PER_SEC,
+        };
+        // a little past secs, for the file's header and a bitrate that runs higher at the start
+        let want = (secs * per_sec * 1.1) as usize + 64 * 1024;
+        let wait = if secs >= WHOLE_SECS { WHOLE_WAIT } else { PLAYING_WAIT };
+        while started.elapsed() < wait {
+            if let Some(bytes) = buffer.prefix(want) {
+                return Some(bytes);
+            }
+            if buffer.failed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+    fetch_start(innertube, id, secs).await
+}
+
 async fn fetch_start(innertube: &InnerTube, id: &str, secs: f64) -> Option<Vec<u8>> {
-    // the low quality stream is enough to line the two up, and starts sooner
-    let wish = Wish { is_high: false, ..Wish::default() };
-    let info = innertube.stream(id, &wish).await.ok()?;
+    // the same stream the song plays from, so its link is usually already known
+    let info = innertube.stream(id, &Wish::default()).await.ok()?;
     if info.is_hls {
         return None;
     }
     let want = (secs * BYTES_PER_SEC) as u64;
     let end = info.content_length.map_or(want, |len| want.min(len.saturating_sub(1)));
-    let mut req = innertube.play_http().get(&info.url).header("Range", format!("bytes=0-{end}")).timeout(Duration::from_secs(20));
-    for (k, v) in &info.headers {
-        req = req.header(k, v);
+    fetch_in_pieces(innertube.play_http(), &info.url, &info.headers, end).await
+}
+
+// youtube hands out a big range slowly but many small ones quickly, so the bytes up to end come in
+// pieces fetched side by side
+async fn fetch_in_pieces(http: reqwest::Client, url: &str, headers: &std::collections::HashMap<String, String>, end: u64) -> Option<Vec<u8>> {
+    let mut pieces = tokio::task::JoinSet::new();
+    let count = end / PIECE_BYTES + 1;
+    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(PIECES_AT_ONCE));
+    for i in 0..count {
+        let (from, to) = (i * PIECE_BYTES, ((i + 1) * PIECE_BYTES - 1).min(end));
+        let (http, url, headers, limit) = (http.clone(), url.to_string(), headers.clone(), limit.clone());
+        pieces.spawn(async move {
+            let _turn = limit.acquire_owned().await.ok()?;
+            let mut req = http.get(&url).header("Range", format!("bytes={from}-{to}")).timeout(Duration::from_secs(20));
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            Some((i, resp.bytes().await.ok()?.to_vec()))
+        });
     }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
+    let mut got: Vec<(u64, Vec<u8>)> = Vec::with_capacity(count as usize);
+    while let Some(done) = pieces.join_next().await {
+        got.push(done.ok()??);
     }
-    resp.bytes().await.ok().map(|b| b.to_vec())
+    got.sort_by_key(|(i, _)| *i);
+    Some(got.into_iter().flat_map(|(_, bytes)| bytes).collect())
 }
 
 // decoded mono audio and its sample rate
@@ -340,6 +457,24 @@ fn best_offset(song: &[f32], video: &[f32]) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+
+    // a song that's playing lines up from its own audio, without asking youtube
+    #[tokio::test]
+    async fn lines_up_from_the_playing_audio() {
+        let buffer = StreamBuffer::new();
+        buffer.set_total(1_000_000);
+        buffer.push(&vec![7u8; 400_000]);
+        remember_audio("playing-song", &buffer, Some(100.0));
+        let innertube = InnerTube::new();
+        // 24 seconds of a 10 kB a second file, plus room for the header
+        let got = song_start(&innertube, "playing-song", 24.0).await.unwrap();
+        assert_eq!(got.len(), (24.0 * 10_000.0 * 1.1) as usize + 64 * 1024);
+        // the whole song waits for the download to finish, then takes all of it
+        buffer.push(&vec![7u8; 600_000]);
+        buffer.finish(true);
+        assert_eq!(song_start(&innertube, "playing-song", WHOLE_SECS).await.unwrap().len(), 1_000_000);
+    }
+
     use super::*;
 
     const VIDEO_SECS: f64 = 110.0;
