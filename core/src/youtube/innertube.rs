@@ -30,7 +30,14 @@ pub struct InnerTube {
 // words in a video's title that mark it as something other than the song itself
 const NOT_THE_SONG: &[&str] = &[
     "trailer", "teaser", "preview", "highlight medley", "behind", "making", "reaction", "dance practice", "practice", "choreography",
-    "fancam", "focus", "concept film", "comeback show", "showcase", "interview", "episode", "vlog", "challenge", "cover", "shorts",
+    "fancam", "focus", "concept film", "comeback show", "showcase", "interview", "episode", "vlog", "challenge", "cover", "shorts", "mmd", "fan made", "fanmade", "amv", "fmv", "edit audio", "sped up", "slowed", "8d audio", "nightcore",
+];
+
+// words in a title that mark a stage or a live show, the only kind of someone else's upload that's taken
+const STAGE: &[&str] = &[
+    "stage", "live", "무대", "라이브", "performance", "inkigayo", "인기가요", "music bank", "뮤직뱅크", "m countdown", "mcountdown",
+    "엠카", "show champion", "쇼챔", "음악중심", "music core", "the show", "더쇼", "studio choom", "cdtv", "concert", "콘서트", "festival",
+    "페스티벌", "lollapalooza", "coachella", "mama", "awards", "가요대전", "가요대축제", "가요제", "show!", "simply k-pop",
 ];
 
 // words in a title that mark a lyric video
@@ -1374,8 +1381,8 @@ impl InnerTube {
             let lower = title.to_lowercase();
             NOT_THE_SONG.iter().any(|word| lower.contains(word) && !song_lower.contains(word))
         };
-        // how well a result fits: 0 it isn't the song's video, 1 someone else's upload such as a stage from a
-        // broadcaster, 2 an upload from the artist's own channel, 3 an official music video
+        // how well a result fits: 0 it isn't the song's video, 1 a stage or show someone else put up, 2 an upload
+        // from the artist's own channel, 3 an official music video
         let is_lyrics = |title: &str| {
             let lower = title.to_lowercase();
             LYRICS.iter().any(|word| lower.contains(word) && !song_lower.contains(word))
@@ -1394,10 +1401,13 @@ impl InnerTube {
             let words = format!(" {} ", title_words(&cand.title));
             let names_artist = want_artists.iter().any(|wa| words.contains(&format!(" {wa} ")));
             let official = cand.music_video_type.as_deref() == Some("MUSIC_VIDEO_TYPE_OMV");
+            let lower = cand.title.to_lowercase();
+            let a_stage = STAGE.iter().any(|word| lower.contains(word));
             match (official, from_artist, names_artist) {
                 (true, true, _) | (true, _, true) => 3,
                 (_, true, _) => 2,
-                (_, _, true) => 1,
+                // someone else's upload only when it's a stage or a show, not a fan's animation or edit
+                (_, _, true) if a_stage => 1,
                 _ => 0,
             }
         };
