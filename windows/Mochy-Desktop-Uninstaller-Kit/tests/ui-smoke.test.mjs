@@ -28,7 +28,7 @@ test("modular UI inherits every simulated Settings locale, no language selector,
  const modules = ["locale","messages","session","adapter-demo","adapter-host","ui"];
  const sources = await Promise.all(modules.map(name=>readFile(new URL("../src/"+name+".mjs",import.meta.url),"utf8")));
  const script = sources.map(source=>source.replace(/^import .*$/gm,"").replace(/^export /gm,"")).join("\n");
- for(const locale of ["en","pt-BR","fr","ko","es-419"]){
+ for(const locale of ["en","pt-BR","fr","ko","es-419","tr"]){
    const {el,context}=rig(locale);vm.runInContext(script,context);
    await Promise.resolve();await Promise.resolve();await new Promise(r=>setTimeout(r,0));
    assert.equal(context.document.documentElement.lang,locale);

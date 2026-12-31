@@ -19,8 +19,8 @@ async function ready(r=rig(),locale="en"){
   const session=new InstallerSession(r.adapter);await session.initialize();session.setLocale(locale);session.continue();
   return {session,r};
 }
-test("five complete locale dictionaries and JSON exports are synchronized",async()=>{
-  assert.equal(DEFAULT_LOCALE,"en");assert.equal(SUPPORTED_LOCALES.length,5);
+test("all locale dictionaries and JSON exports are synchronized",async()=>{
+  assert.equal(DEFAULT_LOCALE,"en");assert.equal(SUPPORTED_LOCALES.length,6);
   const keys=Object.keys(MESSAGES.en).sort();
   for(const {code,name} of SUPPORTED_LOCALES){
     assert.equal(MESSAGES[code].name,name);
@@ -31,6 +31,7 @@ test("five complete locale dictionaries and JSON exports are synchronized",async
 });
 test("canonical locales, explicit aliases and unsupported values",()=>{
   for(const {code} of SUPPORTED_LOCALES)assert.equal(canonicalLocale(code.toLowerCase()),code);
+  assert.equal(canonicalLocale("TR_tr"),"tr");assert.equal(resolveAppLocale(null,"tr"),"tr");
   assert.equal(canonicalLocale("pt"),"pt-BR");assert.equal(canonicalLocale("es"),"es-419");assert.equal(canonicalLocale("ja"),null);
   assert.equal(resolveAppLocale(null,"ko"),"ko");assert.equal(resolveAppLocale("fr","ko"),"fr");assert.equal(resolveAppLocale(null,"invalid"),"en");
 });

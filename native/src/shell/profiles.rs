@@ -262,7 +262,11 @@ fn rasterize_rotated_text_rgba(phrase: &str, strip_w: f32, font_px_1x: f32, line
 
 fn rasterize_rotated_marquee_rgba(name: &str) -> (u32, u32, f32, Vec<u8>) {
     let display = if name.trim().is_empty() { crate::i18n::tr_str("LISTENER") } else { name.trim() };
-    let phrase = if crate::i18n::current_language() == crate::i18n::Language::Spanish { format!("TARJETA DE {display}   ·   ") } else { format!("{}'s CARD   ·   ", display) };
+    let phrase = match crate::i18n::current_language() {
+        crate::i18n::Language::Spanish => format!("TARJETA DE {display}   ·   "),
+        crate::i18n::Language::Turkish => format!("{display}   ·   DİNLEYİCİ KARTI   ·   "),
+        _ => format!("{display}'s CARD   ·   "),
+    };
     rasterize_rotated_text_rgba(&phrase, 48.0, 16.5, 22.0, Color::hex(0x8a8a8a), 2.0)
 }
 

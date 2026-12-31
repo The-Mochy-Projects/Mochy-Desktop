@@ -401,7 +401,7 @@ impl Backend {
             let mut settings = runtime.block_on(library.get_settings());
             let key = "/behavior/language";
             if !path.exists() && settings.prefs.pointer(key).is_none()
-                && matches!(seed.trim(), "es" | "en" | "ko" | "fr" | "pt-BR")
+                && crate::i18n::Language::from_str(seed.trim()) != crate::i18n::Language::System
             {
                 settings.prefs["behavior"]["language"] = serde_json::json!(seed.trim());
                 runtime.block_on(library.update_settings(settings.clone()))?;

@@ -9,8 +9,8 @@ use resvg::tiny_skia::{BlendMode, FillRule, Paint, Path, PathBuilder, Pixmap, St
 use std::sync::mpsc;
 
 // only scripts whose letters stand apart, since each letter is drawn on its own
-const WORDS: [&str; 12] = [
-    "WELCOME", "환영합니다", "BIENVENIDO", "BIENVENUE", "BEM-VINDO", "ようこそ", "WILLKOMMEN", "欢迎", "BENVENUTO", "ВІТАЄМО", "WELKOM", "SELAMAT DATANG",
+const WORDS: [&str; 13] = [
+    "WELCOME", "환영합니다", "BIENVENIDO", "BIENVENUE", "BEM-VINDO", "HOŞ GELDİN", "ようこそ", "WILLKOMMEN", "欢迎", "BENVENUTO", "ВІТАЄМО", "WELKOM", "SELAMAT DATANG",
 ];
 
 const SIZE: f32 = 705.0;
@@ -131,6 +131,7 @@ fn own_word(language: Language) -> usize {
         Language::Spanish => 2,
         Language::French => 3,
         Language::PortugueseBrazilian => 4,
+        Language::Turkish => 5,
         _ => 0,
     }
 }

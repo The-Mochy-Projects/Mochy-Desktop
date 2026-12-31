@@ -23,7 +23,7 @@ class Engine {
         bool clean=true;
         try{
             Progress("prepare",null,true);
-            if(Array.IndexOf(new[]{"en","fr","es-419","ko","pt-BR"},language)<0)throw new IOException("Locale");
+            if(Array.IndexOf(new[]{"en","fr","es-419","ko","pt-BR","tr"},language)<0)throw new IOException("Locale");
             string dir=Product.Validate(input),old=Product.Location();
             bool update=old!=null;
             if(update&&!String.Equals(dir,old,StringComparison.OrdinalIgnoreCase))throw new IOException("Already installed elsewhere");

@@ -1,6 +1,8 @@
 // the app's words in multiple languages: the english text written in the code is the key, so tr() swaps a &'static str as it's drawn and call sites stay as they are
 // owned text (song titles, lyrics, typed words) is never looked up, so a song called "Home" stays "Home"; formatted ui lines go through tr() by hand
 
+mod turkish;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -15,9 +17,15 @@ pub enum Language {
     Spanish = 3,
     French = 4,
     PortugueseBrazilian = 5,
+    Turkish = 6,
 }
 
 impl Language {
+    pub const OPTIONS: [Self; 7] = [
+        Self::System, Self::English, Self::Korean, Self::Spanish, Self::French,
+        Self::PortugueseBrazilian, Self::Turkish,
+    ];
+
     pub fn from_str(s: &str) -> Self {
         match s {
             "en" => Language::English,
@@ -25,6 +33,7 @@ impl Language {
             "es" => Language::Spanish,
             "fr" => Language::French,
             "pt-BR" => Language::PortugueseBrazilian,
+            "tr" => Language::Turkish,
             _ => Language::System,
         }
     }
@@ -37,6 +46,7 @@ impl Language {
             Language::Spanish => "es",
             Language::French => "fr",
             Language::PortugueseBrazilian => "pt-BR",
+            Language::Turkish => "tr",
         }
     }
 
@@ -48,13 +58,14 @@ impl Language {
             Language::Spanish => "Español",
             Language::French => "Français",
             Language::PortugueseBrazilian => "Português (BR)",
+            Language::Turkish => "Türkçe",
         }
     }
 }
 
 static CHOICE: AtomicU8 = AtomicU8::new(Language::System as u8);
 
-// "system", "en", "ko", "es", "fr", "pt-BR", from the language setting
+// The stored code from the language setting.
 pub fn set_choice(choice: &str) {
     let lang = Language::from_str(choice);
     CHOICE.store(lang as u8, Ordering::Relaxed);
@@ -67,6 +78,7 @@ pub fn current_language() -> Language {
         3 => Language::Spanish,
         4 => Language::French,
         5 => Language::PortugueseBrazilian,
+        6 => Language::Turkish,
         _ => detect_system_language(),
     }
 }
@@ -83,24 +95,20 @@ pub fn ko(s: &str) -> Option<&'static str> {
 
 fn detect_system_language() -> Language {
     static L: OnceLock<Language> = OnceLock::new();
-    *L.get_or_init(|| {
-        sys_locale::get_locale()
-            .map(|l| l.to_ascii_lowercase())
-            .and_then(|l| {
-                if l.starts_with("ko") {
-                    Some(Language::Korean)
-                } else if l.starts_with("es") {
-                    Some(Language::Spanish)
-                } else if l.starts_with("fr") {
-                    Some(Language::French)
-                } else if l.starts_with("pt-br") || l.starts_with("pt_br") {
-                    Some(Language::PortugueseBrazilian)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(Language::English)
-    })
+    *L.get_or_init(|| sys_locale::get_locale().as_deref().map(language_for_locale).unwrap_or(Language::English))
+}
+
+fn language_for_locale(locale: &str) -> Language {
+    let lower = locale.to_ascii_lowercase();
+    let mut parts = lower.split(['-', '_', '.', '@']);
+    match parts.next() {
+        Some("ko") => Language::Korean,
+        Some("es") => Language::Spanish,
+        Some("fr") => Language::French,
+        Some("pt") if parts.next() == Some("br") => Language::PortugueseBrazilian,
+        Some("tr") => Language::Turkish,
+        _ => Language::English,
+    }
 }
 
 fn table_for(lang: Language) -> &'static HashMap<&'static str, &'static str> {
@@ -109,6 +117,7 @@ fn table_for(lang: Language) -> &'static HashMap<&'static str, &'static str> {
         Language::Spanish => spanish_table(),
         Language::French => french_table(),
         Language::PortugueseBrazilian => portuguese_table(),
+        Language::Turkish => turkish_table(),
         _ => english_table(),
     }
 }
@@ -139,17 +148,33 @@ fn portuguese_table() -> &'static HashMap<&'static str, &'static str> {
     T.get_or_init(|| PT_BR.iter().copied().collect())
 }
 
+fn turkish_table() -> &'static HashMap<&'static str, &'static str> {
+    static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    T.get_or_init(|| turkish::STRINGS.iter().copied().collect())
+}
+
 // Keep persisted dates and library metadata language-neutral.
+const MONTH_TR: [&str; 12] = ["Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+    "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık"];
+
 const MONTH_ES: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio",
     "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
 
 pub fn recap_month(label: &str) -> String {
-    if current_language() == Language::Spanish {
+    recap_month_for(current_language(), label)
+}
+
+fn recap_month_for(lang: Language, label: &str) -> String {
+    if matches!(lang, Language::Spanish | Language::Turkish) {
         let names = ["JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
             "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"];
         if let Some((month, year)) = label.split_once(' ') {
             if let Some(i) = names.iter().position(|&m| m == month) {
-                return format!("{} {year}", MONTH_ES[i].to_uppercase());
+                let month = match lang {
+                    Language::Turkish => MONTH_TR[i].replace('i', "İ").to_uppercase(),
+                    _ => MONTH_ES[i].to_uppercase(),
+                };
+                return format!("{month} {year}");
             }
         }
     }
@@ -157,11 +182,18 @@ pub fn recap_month(label: &str) -> String {
 }
 
 pub fn profile_date(label: &str) -> String {
-    if current_language() == Language::Spanish {
+    profile_date_for(current_language(), label)
+}
+
+fn profile_date_for(lang: Language, label: &str) -> String {
+    if matches!(lang, Language::Spanish | Language::Turkish) {
         let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         if let Some((month, rest)) = label.split_once(' ') {
             if let (Some(i), Some((day, year))) = (names.iter().position(|&m| m == month), rest.split_once(", ")) {
-                return format!("{day} de {} de {year}", MONTH_ES[i]);
+                return match lang {
+                    Language::Turkish => format!("{day} {} {year}", MONTH_TR[i]),
+                    _ => format!("{day} de {} de {year}", MONTH_ES[i]),
+                };
             }
         }
     }
@@ -209,6 +241,7 @@ fn patterns_for(lang: Language) -> &'static [(&'static str, &'static str)] {
         Language::Spanish => &ES_PATTERNS,
         Language::French => &FR_PATTERNS,
         Language::PortugueseBrazilian => &PT_BR_PATTERNS,
+        Language::Turkish => turkish::PATTERNS,
         _ => &[],
     }
 }
@@ -241,9 +274,14 @@ fn fill(lang: Language, en: &str, loc_pat: &str, s: &str) -> Option<String> {
         if cap.is_empty() || (numeric[i - 1] && !cap.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')) {
             return None;
         }
-        // a hole holding a ui word (a playlist called "Liked songs") reads in current language too
         // Names and search queries are user data, even when they match a UI key.
-        let literal = lang == Language::Spanish && (en.starts_with("View ") || en.starts_with("Hey, ") || en.starts_with("Sync from ") || en.starts_with("No local songs match ") || en.starts_with("Hello, ") || en.starts_with("Welcome "));
+        let literal = match lang {
+            // Only the two compound playback alerts embed another translatable UI message.
+            Language::Turkish => !(en.starts_with("{} The last few songs") || en.starts_with("{} The next song")),
+            Language::Spanish => en.starts_with("View ") || en.starts_with("Hey, ") || en.starts_with("Sync from ")
+                || en.starts_with("No local songs match ") || en.starts_with("Hello, ") || en.starts_with("Welcome "),
+            _ => false,
+        };
         caps.push(if literal { cap } else { table_for(lang).get(cap).copied().unwrap_or(cap) });
         rest = &rest[at + part.len()..];
     }
@@ -4452,11 +4490,12 @@ mod tests {
         assert_eq!(spanish_table().len(), ES.len());
         assert_eq!(french_table().len(), FR.len());
         assert_eq!(portuguese_table().len(), PT_BR.len());
+        assert_eq!(turkish_table().len(), turkish::STRINGS.len());
     }
 
     #[test]
     fn player_controls_have_translations() {
-        for lang in [Language::Spanish, Language::French, Language::PortugueseBrazilian, Language::Korean] {
+        for lang in [Language::Spanish, Language::French, Language::PortugueseBrazilian, Language::Korean, Language::Turkish] {
             for key in ["Language", "System", "Player style", "Edge to edge", "Square", "Repeat",
                         "Repeat off", "Repeat queue", "Repeat current song", "Playback speed",
                         "Changing speed also changes pitch."] {
@@ -4511,7 +4550,7 @@ mod tests {
     fn untold(line: &str) -> Vec<Language> {
         let is_name = ["Spotify", "Apple Music", "Tidal", "YouTube Music", "Google"].contains(&line);
         let is_told = |lang: Language| is_name || table_for(lang).contains_key(line) || patterns_for(lang).iter().any(|(en, there)| fill(lang, en, there, line).is_some());
-        [Language::Korean, Language::Spanish, Language::French, Language::PortugueseBrazilian].into_iter().filter(|lang| !is_told(*lang)).collect()
+        [Language::Korean, Language::Spanish, Language::French, Language::PortugueseBrazilian, Language::Turkish].into_iter().filter(|lang| !is_told(*lang)).collect()
     }
 
     #[test]
@@ -4521,6 +4560,55 @@ mod tests {
         // a hole stands for a name or a number, which the patterns take either way
         for line in said.map(|s| s.replace("{service}", "Spotify").replace("{YOUTUBE}", "YouTube Music").replace("{status}", "500").replace("{}", "Spotify")) {
             assert!(untold(&line).is_empty(), "{:?}: {line}", untold(&line));
+        }
+    }
+
+    #[test]
+    fn turkish_locale_and_dates() {
+        for locale in ["tr", "tr-TR", "TR_tr.UTF-8", "tr-CY"] {
+            assert_eq!(language_for_locale(locale), Language::Turkish);
+        }
+        assert_eq!(language_for_locale("trv-TW"), Language::English);
+        assert_eq!(language_for_locale("pt_BR"), Language::PortugueseBrazilian);
+        assert_eq!(language_for_locale("es-419"), Language::Spanish);
+        assert_eq!(Language::Turkish.native_name(), "Türkçe");
+        for language in Language::OPTIONS {
+            assert_eq!(Language::from_str(language.code()), language);
+        }
+        assert_eq!(recap_month_for(Language::Turkish, "APRIL 2026"), "NİSAN 2026");
+        assert_eq!(recap_month_for(Language::Turkish, "MAY 2026"), "MAYIS 2026");
+        assert_eq!(profile_date_for(Language::Turkish, "Aug 3, 2026"), "3 Ağustos 2026");
+        assert_eq!(profile_date_for(Language::Turkish, "unknown"), "unknown");
+    }
+
+    #[test]
+    fn turkish_desktop_labels_counts_and_literal_names() {
+        let table = table_for(Language::Turkish);
+        assert_eq!(table["Library"], "Kitaplık");
+        assert_eq!(table["Language"], "Dil");
+        let patterns = patterns_for(Language::Turkish);
+        for (msg, expected) in [
+            ("Found 12 local songs.", "12 yerel şarkı bulundu."),
+            ("2 playlists", "2 çalma listesi"),
+            ("2 of 15 songs", "15 şarkıdan 2 tanesi"),
+            ("Signed in to Spotify", "Spotify oturumu açıldı"),
+            ("Added 3 modules.", "3 modül eklendi."),
+            ("Hello, Home", "Merhaba, Home"),
+            ("Skipped “Home”", "“Home” atlandı"),
+            ("Couldn't play this song. The next song is playing instead.", "Şarkı çalınamadı. Sıradaki şarkı çalıyor."),
+            ("Added 3 songs to Search.", "“Search” listesine 3 şarkı eklendi."),
+            ("Added 3 songs to the queue.", "Sıraya 3 şarkı eklendi."),
+            ("Downloading... 42%", "İndiriliyor… %42"),
+            ("Saved lyrics for 3 of 12 songs.", "12 şarkıdan 3 tanesinin sözleri kaydedildi."),
+        ] {
+            let result = patterns.iter().find_map(|(en, tr)| fill(Language::Turkish, en, tr, msg));
+            assert_eq!(result.as_deref(), Some(expected), "{msg}");
+        }
+        for (en, tr) in patterns {
+            let sample = en.replace("{n}", "42").replace("{}", "İpek");
+            let translated = fill(Language::Turkish, en, tr, &sample).expect(en);
+            assert_eq!(translated.matches("42").count(), en.matches("{n}").count(), "{en}");
+            assert_eq!(translated.matches("İpek").count(), en.matches("{}").count(), "{en}");
         }
     }
 

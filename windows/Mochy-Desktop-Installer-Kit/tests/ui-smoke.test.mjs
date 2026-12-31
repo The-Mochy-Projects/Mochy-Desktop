@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-test("modular UI can show five languages, navigate, finish and change demo app language",async()=>{
+test("modular UI can show all supported languages, navigate, finish and change demo app language",async()=>{
   const map=new Map(),prefs=new Map();
   const cl={add(){},remove(){},toggle(){}};
   function el(id){
@@ -29,7 +29,7 @@ test("modular UI can show five languages, navigate, finish and change demo app l
     for(const [k,v] of Object.entries(globals)){prior[k]=Object.getOwnPropertyDescriptor(globalThis,k);Object.defineProperty(globalThis,k,{value:v,writable:true,configurable:true})}
     await import("../src/ui.mjs?smoke");await Promise.resolve();await Promise.resolve();
     assert.equal(el("language").value,"en");
-    for(const code of ["pt-BR","fr","ko","es-419","en"]){
+    for(const code of ["pt-BR","fr","ko","es-419","tr","en"]){
       el("language").onchange({target:{value:code}});assert.equal(el("language").value,code);
       el("next").onclick();assert(el("content").innerHTML.includes('id="path"'));
       el("back").onclick();

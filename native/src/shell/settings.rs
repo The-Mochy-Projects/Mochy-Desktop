@@ -626,7 +626,7 @@ fn lab_hub_card<'a>(
                         .child(text(title, bold(15.5, *TEXT)))
                         .child_if(active_dot, || div().size(7.0, 7.0).radius(3.5).bg(GREEN)),
                 )
-                .child(text(subtitle.into(), font(12.5, *TEXT_SECONDARY))),
+                .child(text(tr(subtitle.into()), font(12.5, *TEXT_SECONDARY))),
         )
         .child_opt(preview)
         .child(icon("chevron", 15.0, *TEXT_SECONDARY))
@@ -1303,26 +1303,15 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
         .child(card_group().child(r_blur).child(row_divider()).child(r_bq).child(row_divider()).child(r_eb).child(row_divider()).child(r_anim))
 }
 
-// the app's language: the computer's own, or english, korean, spanish, french, portuguese whatever the computer uses
 fn language_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
-    let opts = [
-        ("system", "System"),
-        ("en", "English"),
-        ("ko", "한국어"),
-        ("es", "Español"),
-        ("fr", "Français"),
-        ("pt-BR", "Português (BR)"),
-    ];
     let current = super::settings_prefs::language(&shell.settings).to_string();
 
-    // horizontally scrollable row of language pills with visible scrollbar
-    let mut strip = row()
-        .id(id("bh-lang-strip"))
-        .gap(8.0)
-        .scroll_x(id("bh-lang-strip"))
-        .no_shrink();
+    // Wrap at the available width so the last languages remain reachable on small windows.
+    let mut strip = row().w_full().wrap().gap(8.0);
 
-    for (idx, (value, label)) in opts.into_iter().enumerate() {
+    for (idx, language) in crate::i18n::Language::OPTIONS.into_iter().enumerate() {
+        let value = language.code();
+        let label = language.native_name();
         let me = id_at("bh-lang", idx);
         let on = value == current;
         if ui.clicked(me) && !on {
@@ -1338,34 +1327,7 @@ fn language_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
         strip = strip.child(action_pill(ui, me, label, false, on));
     }
 
-    // horizontal scrollbar track at bottom (visual indicator)
-    let scrollbar_track = div()
-        .id(id("bh-lang-scrollbar-track"))
-        .absolute(Some(0.0), None, Some(0.0), None)
-        .h(3.0)
-        .radius(1.5)
-        .bg(Color::WHITE.with_alpha(0.12));
-
-    // scrollbar thumb indicator (visual only - shows scrollable area)
-    let scrollbar_thumb = div()
-        .id(id("bh-lang-scrollbar-thumb"))
-        .absolute(Some(0.0), None, Some(0.0), None)
-        .h(3.0)
-        .radius(1.5)
-        .bg(Color::WHITE.with_alpha(0.4))
-        .w_pct(0.25);  // thumb covers ~25% indicating scrollable content
-
-    let scrollbar = div()
-        .id(id("bh-lang-scrollbar"))
-        .absolute(Some(0.0), None, Some(0.0), None)
-        .h(3.0)
-        .child(scrollbar_track)
-        .child(scrollbar_thumb);
-
-    let copy = text("Language", bold(14.0, *TEXT)).wrap();
-    let pills_container = div().w_full().h(48.0).clip().child(strip).child(scrollbar);
-
-    col().w_full().px(14.0).py(10.0).gap(6.0).child(copy).child(pills_container)
+    col().w_full().px(14.0).py(10.0).gap(6.0).child(text("Language", bold(14.0, *TEXT)).wrap()).child(strip)
 }
 
 // three pills for how sharp blurs are, with a line under saying what the picked one costs

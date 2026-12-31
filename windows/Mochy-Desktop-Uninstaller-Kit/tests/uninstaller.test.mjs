@@ -16,7 +16,7 @@ function rig(context={installed:true,locale:"es-419",canPurge:true,appRunning:fa
 async function ready(r=rig()){const s=new UninstallSession(r.adapter);await s.initialize();return{s,r}}
 const success=(dataOutcome="kept")=>({status:"success",musicPreserved:true,dataOutcome});
 const event=(a,phase,percent,cancellable,removalStarted=false)=>({operationId:a.req.operationId,phase,percent,cancellable,removalStarted});
-test("five dictionaries contain all keys and match JSON",async()=>{
+test("all dictionaries contain all keys and match JSON",async()=>{
  const keys=Object.keys(MESSAGES.en).sort();
  for(const {code,name} of SUPPORTED_LOCALES){
   const l=MESSAGES[code];assert.equal(l.name,name);assert.deepEqual(Object.keys(l).sort(),keys);

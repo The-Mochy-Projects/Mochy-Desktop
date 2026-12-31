@@ -70,7 +70,7 @@ class RemovalTests {
             Expect(Run(true).Contains("removed")&&File.Exists(Product.Desktop)&&!File.Exists(lib)&&!File.Exists(other)&&!File.Exists(reg)&&File.ReadAllText(music)=="ID3","profiles + unrelated link + music");
             Expect(!File.Exists(cover)&&File.ReadAllText(foreign)=="ID3","cache signature");
             File.Delete(Product.Desktop);
-            foreach(string lang in new[]{"en","pt-BR","fr","ko","unknown","es"}){
+            foreach(string lang in new[]{"en","pt-BR","fr","ko","tr","unknown","es"}){
                 Setup();Write(lang);
                 string log=path+"-"+lang+".txt";
                 string exe=Path.Combine(path,"Uninstall.exe");

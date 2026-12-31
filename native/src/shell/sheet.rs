@@ -823,9 +823,9 @@ const RATES: [(f32, &str); 7] = [
     (0.5, "0.5×"), (0.75, "0.75×"), (1.0, "1×"), (1.25, "1.25×"),
     (1.5, "1.5×"), (1.75, "1.75×"), (2.0, "2×"),
 ];
-const LANGUAGES: [(&str, &str); 6] = [
+const LANGUAGES: [(&str, &str); 7] = [
     ("es", "Español"), ("en", "English"), ("pt", "Português"),
-    ("fr", "Français"), ("ja", "日本語"), ("ko", "한국어"),
+    ("fr", "Français"), ("ja", "日本語"), ("ko", "한국어"), ("tr", "Türkçe"),
 ];
 const REPEAT_CHOICES: [u8; 3] = [super::playback::REPEAT_OFF, super::playback::REPEAT_ALL, super::playback::REPEAT_ONE];
 

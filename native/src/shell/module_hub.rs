@@ -84,7 +84,7 @@ fn tile<'a>(shell: &mut Shell, ui: &mut Ui, shelf: Shelf, glyph: &'static str, i
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(shelf_name(shelf), bold(16.0, *TEXT).lines(1)))
-                .child(text(format!("{count} modules"), font(12.0, FAINT).lines(1))),
+                .child(text(crate::i18n::tr(format!("{count} modules").into()), font(12.0, FAINT).lines(1))),
         )
 }
 

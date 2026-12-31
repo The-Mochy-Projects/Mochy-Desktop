@@ -1,7 +1,8 @@
 export const DEFAULT_LOCALE = "en";
 export const SUPPORTED_LOCALES = Object.freeze([
   {code:"en", name:"English"}, {code:"pt-BR", name:"Português (Brasil)"},
-  {code:"fr", name:"Français"}, {code:"ko", name:"한국어"}, {code:"es-419", name:"Español (Latinoamérica)"}
+  {code:"fr", name:"Français"}, {code:"ko", name:"한국어"}, {code:"es-419", name:"Español (Latinoamérica)"},
+  {code:"tr", name:"Türkçe"}
 ].map(Object.freeze));
 
 /** Resolve only explicit, known codes. Unknown values must not overwrite preferences. */
@@ -12,7 +13,7 @@ export function canonicalLocale(value) {
   if (match) return match.code;
   // Compatibility with common earlier keys for the same language family.
   const aliases = {"pt":"pt-BR", "es":"es-419", "en-us":"en", "en-gb":"en",
-    "fr-fr":"fr", "ko-kr":"ko"};
+    "fr-fr":"fr", "ko-kr":"ko", "tr-tr":"tr", "tr-cy":"tr"};
   return Object.hasOwn(aliases,v) ? aliases[v] : null;
 }
 /** On first launch use the installer seed; on upgrades retain the existing supported preference. */

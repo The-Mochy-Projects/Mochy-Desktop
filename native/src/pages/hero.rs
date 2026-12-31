@@ -703,7 +703,7 @@ impl Hero {
                     let t = format_song_title(res);
                     (lbl.to_string(), None, t, res_playing)
                 }
-                _ => ("Gacha here!".to_string(), None, crate::i18n::tr_str("Random plays").to_string(), false),
+                _ => (crate::i18n::tr_str("Gacha here!").to_string(), None, crate::i18n::tr_str("Random plays").to_string(), false),
             }
         } else {
             let is_playing = playing && card.song.as_ref().is_some_and(|s| current.is_some_and(|c| c.id == s.id));

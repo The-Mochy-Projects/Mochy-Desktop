@@ -159,7 +159,7 @@ partial class Host:Form {
             if(double.Parse(second,System.Globalization.CultureInfo.InvariantCulture)<=double.Parse(first,System.Globalization.CultureInfo.InvariantCulture))throw new Exception("No automatic playback");
             if(await w.ExecuteScriptAsync("!document.querySelector('#motion') && document.querySelector('.window-controls').children.length===3")!="true")throw new Exception("Unexpected titlebar controls");
             File.AppendAllText("autoplay.txt"," titlebar OK");
-            foreach(var lang in new[]{"en","ko","fr","pt-BR","es-419","setup","progress","finish"}){
+            foreach(var lang in new[]{"en","ko","fr","pt-BR","tr","es-419","setup","progress","finish"}){
                 if(lang=="setup")await w.ExecuteScriptAsync("document.querySelector('#next').click()");
                 else if(lang=="progress")await w.ExecuteScriptAsync("document.querySelector('#install').click()");
                 else if(lang=="finish"){for(int i=0;i<80&&busy;i++)await Task.Delay(100);}

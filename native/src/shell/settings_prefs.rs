@@ -129,7 +129,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Distance blur", keywords: "lyrics blur", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "High quality bloom", keywords: "glow bloom lyrics", cat: Category::NowPlaying, sub: None },
     SearchEntry { title: "Data saver", keywords: "bandwidth low", cat: Category::Behavior, sub: None },
-    SearchEntry { title: "Language", keywords: "language idioma langue sistema korean english spanish french portuguese 한국어 언어 español français português", cat: Category::Behavior, sub: None },
+    SearchEntry { title: "Language", keywords: "language idioma langue sistema korean english spanish french portuguese turkish türkçe turkce dil 한국어 언어 español français português", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Background restriction", keywords: "background ram memory battery sleep light low power", cat: Category::Behavior, sub: None },
     SearchEntry { title: "Hide explicit songs", keywords: "explicit filter home", cat: Category::Behavior, sub: None },
     #[cfg(target_os = "linux")]
@@ -299,7 +299,7 @@ pub(crate) fn hangul_readings(s: &AppSettings) -> bool {
     pref_bool(s, &["nowPlaying", "hangulReadings"], crate::i18n::korean())
 }
 
-// "system", "en", "ko", "es", "fr", "pt-BR"
+// The saved language code, defaulting to the system locale.
 pub(crate) fn language(s: &AppSettings) -> &str {
     pref_str(s, &["behavior", "language"], "system")
 }
@@ -447,14 +447,16 @@ pub(crate) fn background_restriction_enabled(s: &AppSettings) -> bool {
 }
 
 pub(crate) fn search_matches(query: &str) -> Vec<&'static SearchEntry> {
-    let q = query.trim().to_lowercase();
+    // Unicode lowercasing of İ produces i plus a combining dot, which breaks “DİL” and “İndir”.
+    let fold = |s: &str| s.to_lowercase().replace("i\u{307}", "i");
+    let q = fold(query.trim());
     if q.is_empty() {
         return Vec::new();
     }
     SEARCH_INDEX
         .iter()
         .filter(|e| {
-            let translated = |s: &str| crate::i18n::tr_exact(s).is_some_and(|t| t.to_lowercase().contains(&q));
+            let translated = |s: &str| crate::i18n::tr_exact(s).is_some_and(|t| fold(t).contains(&q));
             let ko = |s: &str| crate::i18n::ko(s).is_some_and(|k| k.contains(&q));
             e.title.to_lowercase().contains(&q) || e.keywords.to_lowercase().contains(&q) || e.cat.label().to_lowercase().contains(&q) || translated(e.title) || translated(e.cat.label()) || ko(e.title) || ko(e.cat.label())
         })
@@ -471,12 +473,15 @@ mod tests {
         assert_eq!(language(&s), "system");
         assert!(!square_player(&s));
         set_pref(&mut s, &["nowPlaying", "squarePlayer"], json!(true));
-        for code in ["es", "en", "ko", "fr", "pt-BR", "system"] {
+        for code in ["es", "en", "ko", "fr", "pt-BR", "tr", "system"] {
             set_pref(&mut s, &["behavior", "language"], json!(code));
             assert_eq!(language(&s), code);
             assert!(square_player(&s));
         }
         assert!(search_matches("cuadrado").iter().any(|e| e.title == "Player style"));
+        for query in ["Türkçe", "TÜRKÇE", "DİL"] {
+            assert!(search_matches(query).iter().any(|e| e.title == "Language"));
+        }
         assert!(search_matches("idioma").iter().any(|e| e.title == "Language"));
     }
 
