@@ -911,6 +911,11 @@ impl Shell {
                 }
             }
             Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
+            Reply::VideoOffset { song_id, video_id, seconds } => {
+                if let Some(yt) = self.yt_video.as_ref().filter(|v| v.song_id() == song_id && v.video_id() == video_id) {
+                    yt.set_offset(seconds);
+                }
+            }
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {
                 // keep only the newest pending gpu reply of each kind while hidden
                 self.deferred.retain(|prev| std::mem::discriminant(prev) != std::mem::discriminant(&gpu));

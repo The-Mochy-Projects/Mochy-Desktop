@@ -45,6 +45,7 @@ mod ui;
 mod video;
 #[cfg(target_os = "macos")]
 mod video_chip;
+mod video_sync;
 mod widgets;
 
 use std::sync::{Arc, Mutex};

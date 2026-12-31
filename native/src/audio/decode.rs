@@ -367,7 +367,7 @@ fn scale(stereo: &mut [f32], gain: f32) {
 }
 
 // symphonia's own decoders plus opus, built once, so a phone's opus files and webm downloads play like any other song
-fn codecs() -> &'static CodecRegistry {
+pub(crate) fn codecs() -> &'static CodecRegistry {
     static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
     CODECS.get_or_init(|| {
         let mut registry = CodecRegistry::new();

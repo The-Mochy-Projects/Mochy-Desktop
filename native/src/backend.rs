@@ -107,6 +107,9 @@ pub struct StorageStats {
     pub covers_bytes: u64,
 }
 
+// how long after a music video starts its sound is matched against the song
+const SYNC_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
+
 pub enum Reply {
     // the queue, song and second left playing last time, sent once at startup
     Session(Option<PlayerSession>),
@@ -160,6 +163,9 @@ pub enum Reply {
     ArtistClip { id: String, clip: Option<PathBuf> },
     SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
     VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
+    // how many seconds the music video runs ahead of the song, once its sound has been matched up
+    // none when the two couldn't be matched, and the video plays as it is
+    VideoOffset { song_id: String, video_id: String, seconds: Option<f64> },
     LocalTracks { tracks: Vec<mochy_core::local::LocalTrack>, scanning: bool },
 }
 
@@ -1443,6 +1449,29 @@ impl Backend {
                                         Some(vid) => innertube.video_stream(&vid, high_quality).await.ok(),
                                         None => None,
                                     };
+                                    // match the video's sound against the song in the background; the cover stays up
+                                    // until the answer is in, so the picture first shows already in step
+                                    if let Some(video_id) = stream.as_ref().map(|s| s.video_id.clone()) {
+                                        let (it, out, wk, sid) = (innertube.clone(), outgoing.clone(), wake.clone(), song_id.clone());
+                                        tokio::spawn(async move {
+                                            // waits for the song to get going first, so its own stream isn't sharing the
+                                            // connection with the two this downloads; a video that is the song itself is
+                                            // already in step
+                                            let found = if sid == video_id {
+                                                None
+                                            } else {
+                                                tokio::time::sleep(SYNC_AFTER).await;
+                                                crate::video_sync::music_video_offset(&it, &sid, &video_id).await
+                                            };
+                                            match found {
+                                                Some(seconds) => eprintln!("Music video {video_id} lined up with the song, {seconds:+.2}s."),
+                                                None => eprintln!("Music video {video_id} couldn't be lined up with the song, left as it is."),
+                                            }
+                                            if out.send(Reply::VideoOffset { song_id: sid, video_id, seconds: found }).is_ok() {
+                                                wk();
+                                            }
+                                        });
+                                    }
                                     Some(Reply::VideoStream { song_id, stream })
                                 }
                                 Request::Modules => Some(Reply::Modules(mods.read().await.clone())),
