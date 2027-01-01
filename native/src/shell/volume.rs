@@ -19,12 +19,18 @@ const SEND_EVERY: f32 = 0.12;
 const HOLD_WANTED: f32 = 1.5;
 // the device output page's flat bar
 const BAR_HEIGHT: f32 = 22.0;
+// one mouse wheel notch (48 scene units) nudges volume by 5%, while trackpads scale smoothly from the same unit
+const WHEEL_NOTCH: f32 = 48.0;
+const WHEEL_STEP: f32 = 0.05;
+const WHEEL_MAX_DELTA: f32 = 0.15;
+// how long after the last wheel tick before saving to disk and settling a steered phone
+const WHEEL_SAVE_AFTER: f32 = 0.35;
 
 pub(crate) struct VolumeUi {
     open: bool,
     touched_at: f32,
-    // when the player last drew it, so a pill left open as the player closed comes back folded
-    drawn_at: f32,
+    // which ui frame last drew the pill, so closing and reopening the player folds it back without snapping on idle ticks
+    drawn_frame: u64,
     // where the pointer and the volume were when a drag began on the folded speaker, so it nudges from there instead of jumping
     nudge: Option<(f32, f32)>,
     // the volume moved in this drag and gets saved once it's let go
@@ -39,6 +45,8 @@ pub(crate) struct VolumeUi {
     bar_unsaved: bool,
     // the bottom bar's horizontal slider drag state and pre-mute memory
     mini_unsaved: bool,
+    // when the wheel last moved the volume, so saving and steered-phone settle wait until scrolling stops
+    wheel_unsaved_at: Option<f32>,
     prev_volume: f32,
 }
 
@@ -47,7 +55,7 @@ impl Default for VolumeUi {
         Self {
             open: false,
             touched_at: 0.0,
-            drawn_at: 0.0,
+            drawn_frame: 0,
             nudge: None,
             unsaved: false,
             restored: false,
@@ -56,6 +64,7 @@ impl Default for VolumeUi {
             wanted_until: 0.0,
             bar_unsaved: false,
             mini_unsaved: false,
+            wheel_unsaved_at: None,
             prev_volume: 0.7,
         }
     }
@@ -88,6 +97,7 @@ impl Shell {
     // moves this computer's volume, or the steered phone's a few times a second while the drag goes on
     fn move_volume(&mut self, level: f32, now: f32) {
         if self.steered().and_then(|r| r.volume).is_none() {
+            self.volume.wanted = None;
             self.player.set_volume(level);
             return;
         }
@@ -101,7 +111,8 @@ impl Shell {
 
     // a finished drag, the last spot goes to the phone, and this computer's own level is saved
     fn settle_volume(&mut self, now: f32) {
-        match self.volume.wanted.filter(|_| self.steered().is_some()) {
+        self.volume.wheel_unsaved_at = None;
+        match self.volume.wanted.filter(|_| self.steered().and_then(|r| r.volume).is_some()) {
             Some(level) => {
                 self.volume.sent_at = now;
                 self.volume.wanted_until = now + HOLD_WANTED;
@@ -110,6 +121,51 @@ impl Shell {
             None => self.save_volume(),
         }
     }
+
+    // nudges the volume when the wheel turns over a volume control, up for louder, down for quieter
+    fn apply_wheel_volume(&mut self, scroll_y: f32, now: f32) {
+        if scroll_y == 0.0 {
+            return;
+        }
+        if now > self.volume.wanted_until {
+            self.volume.wanted = None;
+        }
+        let cur = self.shown_volume();
+        let next = wheel_volume(cur, scroll_y);
+        if (next - cur).abs() > 1e-4 {
+            self.move_volume(next, now);
+            self.volume.wheel_unsaved_at = Some(now);
+        }
+    }
+}
+
+// maps vertical scroll delta (negative = wheel up) onto a clamped volume level
+fn wheel_volume(current: f32, scroll_y: f32) -> f32 {
+    let delta = (-scroll_y / WHEEL_NOTCH * WHEEL_STEP).clamp(-WHEEL_MAX_DELTA, WHEEL_MAX_DELTA);
+    (current + delta).clamp(0.0, 1.0)
+}
+
+// saves a wheel-adjusted volume once scrolling pauses, even if the user already closed the sheet or full player
+pub(super) fn flush_pending(shell: &mut Shell, now: f32) {
+    if shell.volume.unsaved || shell.volume.bar_unsaved || shell.volume.mini_unsaved {
+        return;
+    }
+    if let Some(at) = shell.volume.wheel_unsaved_at {
+        if now - at >= WHEEL_SAVE_AFTER {
+            shell.settle_volume(now);
+        }
+    } else if now > shell.volume.wanted_until {
+        shell.volume.wanted = None;
+    }
+}
+
+pub(super) fn has_pending_save(shell: &Shell) -> bool {
+    shell.volume.wheel_unsaved_at.is_some()
+}
+
+// seconds until a debounced wheel volume change should save, so the event loop wakes once to persist it
+pub(super) fn save_in(shell: &Shell, time: f32) -> Option<f32> {
+    shell.volume.wheel_unsaved_at.map(|at| (WHEEL_SAVE_AFTER - (time - at)).max(0.05))
 }
 
 // the speaker or the open pill, plus the level as a percentage beside it while it's open
@@ -118,8 +174,9 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
     let now = ui.time();
     let pointer_y = ui.input.pointer.map(|p| p.1);
     let dragging = ui.dragging(me);
-    let reopened = now - shell.volume.drawn_at > 0.25;
-    shell.volume.drawn_at = now;
+    let frame = ui.frame();
+    let reopened = shell.volume.drawn_frame.wrapping_add(1) != frame;
+    shell.volume.drawn_frame = frame;
     if reopened {
         shell.volume.open = false;
     }
@@ -128,6 +185,7 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
         shell.volume.open = true;
     }
     if dragging {
+        shell.volume.wheel_unsaved_at = None;
         if let Some(level) = dragged_level(ui, me, shell.volume.nudge, pointer_y) {
             if (level - shell.shown_volume()).abs() > 0.001 {
                 shell.move_volume(level, now);
@@ -137,6 +195,11 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
     } else if shell.volume.unsaved {
         shell.volume.unsaved = false;
         shell.settle_volume(now);
+    } else if ui.hovered(me) && ui.input.raw_scroll_y() != 0.0 {
+        let scroll_y = ui.input.raw_scroll_y();
+        shell.apply_wheel_volume(scroll_y, now);
+        shell.volume.open = true;
+        shell.volume.touched_at = now;
     } else if now > shell.volume.wanted_until {
         shell.volume.wanted = None;
     }
@@ -157,6 +220,7 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
 
     let pill = div()
         .id(me)
+        .capture_wheel()
         .size(WIDTH, height)
         .radius(WIDTH * 0.5)
         .no_shrink()
@@ -175,9 +239,11 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
 
 // the same volume as a flat bar on the device output page, the level goes right under the pointer
 pub(super) fn bar<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
+    let wrap_id = id("po-volume-wrap");
     let me = id("po-volume");
     let now = ui.time();
     if ui.dragging(me) {
+        shell.volume.wheel_unsaved_at = None;
         let spot = ui.rect(me).zip(ui.input.pointer).map(|(r, (x, _))| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0));
         if let Some(level) = spot.filter(|l| (l - shell.shown_volume()).abs() > 0.001) {
             shell.move_volume(level, now);
@@ -186,6 +252,9 @@ pub(super) fn bar<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     } else if shell.volume.bar_unsaved {
         shell.volume.bar_unsaved = false;
         shell.settle_volume(now);
+    } else if (ui.hovered(me) || ui.hovered(wrap_id)) && ui.input.raw_scroll_y() != 0.0 {
+        let scroll_y = ui.input.raw_scroll_y();
+        shell.apply_wheel_volume(scroll_y, now);
     } else if now > shell.volume.wanted_until {
         shell.volume.wanted = None;
     }
@@ -193,6 +262,8 @@ pub(super) fn bar<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let lit = hover(ui, me);
     let speaker = if level <= 0.001 { "mute" } else { "volume" };
     row()
+        .id(wrap_id)
+        .capture_wheel()
         .w_full()
         .gap(10.0)
         .align_center()
@@ -217,6 +288,7 @@ pub(super) fn is_open(shell: &Shell) -> bool {
 
 // compact horizontal mute button + slider for the docked bottom player bar
 pub(super) fn mini<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
+    let wrap_id = id("pill-volume-wrap");
     let mute_id = id("pill-mute");
     let bar_id = id("pill-volume");
     let now = ui.time();
@@ -231,9 +303,8 @@ pub(super) fn mini<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         };
         shell.move_volume(next, now);
         shell.settle_volume(now);
-    }
-
-    if ui.dragging(bar_id) || ui.clicked(bar_id) {
+    } else if ui.dragging(bar_id) || ui.clicked(bar_id) {
+        shell.volume.wheel_unsaved_at = None;
         if let (Some(r), Some((px, _))) = (ui.rect(bar_id), ui.input.pointer) {
             let level = ((px - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
             if (level - shell.shown_volume()).abs() > 0.001 {
@@ -244,6 +315,9 @@ pub(super) fn mini<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     } else if shell.volume.mini_unsaved {
         shell.volume.mini_unsaved = false;
         shell.settle_volume(now);
+    } else if (ui.hovered(mute_id) || ui.hovered(bar_id) || ui.hovered(wrap_id)) && ui.input.raw_scroll_y() != 0.0 {
+        let scroll_y = ui.input.raw_scroll_y();
+        shell.apply_wheel_volume(scroll_y, now);
     } else if now > shell.volume.wanted_until {
         shell.volume.wanted = None;
     }
@@ -255,6 +329,8 @@ pub(super) fn mini<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     let track_h = 3.0 + 2.0 * bar_lit;
 
     row()
+        .id(wrap_id)
+        .capture_wheel()
         .gap(4.0)
         .align_center()
         .no_shrink()
@@ -307,4 +383,27 @@ fn dragged_level(ui: &Ui, me: Id, nudge: Option<(f32, f32)>, pointer_y: Option<f
         }
     };
     Some(level.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_up_raises_and_wheel_down_lowers_by_five_percent_per_notch() {
+        assert!((wheel_volume(0.5, -WHEEL_NOTCH) - 0.55).abs() < 1e-5);
+        assert!((wheel_volume(0.5, WHEEL_NOTCH) - 0.45).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wheel_volume_scales_trackpads_smoothly_and_clamps_bursts_and_bounds() {
+        // quarter-notch trackpad delta moves proportionally without jumping
+        assert!((wheel_volume(0.5, -12.0) - 0.5125).abs() < 1e-5);
+        // huge scroll burst is capped at WHEEL_MAX_DELTA per frame
+        assert!((wheel_volume(0.5, -500.0) - (0.5 + WHEEL_MAX_DELTA)).abs() < 1e-5);
+        assert!((wheel_volume(0.5, 500.0) - (0.5 - WHEEL_MAX_DELTA)).abs() < 1e-5);
+        // clamped cleanly to [0.0, 1.0]
+        assert_eq!(wheel_volume(0.98, -WHEEL_NOTCH), 1.0);
+        assert_eq!(wheel_volume(0.02, WHEEL_NOTCH), 0.0);
+    }
 }

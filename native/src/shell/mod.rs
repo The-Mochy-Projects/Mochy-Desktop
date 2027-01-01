@@ -936,6 +936,7 @@ impl Shell {
         self.pump_mcp();
         self.tick_playback(time);
         self.tick_clock(time);
+        volume::flush_pending(self, time);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.sync_mpris();
         #[cfg(any(target_os = "linux", windows))]
@@ -1069,9 +1070,9 @@ impl Shell {
         }
     }
 
-    // whether hidden window ticks are needed at all, only while there's a song or timer to look after
+    // whether hidden window ticks are needed at all, only while there's a song, timer or pending volume save to look after
     pub fn needs_background(&self) -> bool {
-        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running()
+        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running() || volume::has_pending_save(self)
     }
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
@@ -1080,6 +1081,11 @@ impl Shell {
             return Some(Duration::ZERO);
         }
         if self.restricted {
+            if let Some(left) = volume::save_in(self, time) {
+                let slow = (self.playing() || self.sleep_timer.is_running() || self.toast.is_some()).then_some(Duration::from_secs(1));
+                let delay = Duration::from_secs_f32(left);
+                return Some(slow.map_or(delay, |s| s.min(delay)));
+            }
             // while unfocused with background restriction on, skip decorative animations and tick slowly only when playing
             if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() {
                 return Some(Duration::from_secs(1));
@@ -1152,6 +1158,9 @@ impl Shell {
         }
         if self.sleep_timer.is_running() {
             push(Duration::from_millis(500));
+        }
+        if let Some(left) = volume::save_in(self, time) {
+            push(Duration::from_secs_f32(left));
         }
         if let Some(toast::Toast { since: shown, .. }) = &self.toast {
             match shown {
@@ -1353,6 +1362,7 @@ impl Shell {
         let m = Metrics::new(scene.width(), scene.height(), self.phone, self.insets);
         self.tick_playback(time);
         self.tick_clock(time);
+        volume::flush_pending(self, time);
         self.step_launch(time);
         if !self.is_loading() {
             self.handle_clicks(ui);

@@ -80,6 +80,7 @@ pub(crate) struct Hit {
     pub full: Rect,
     pub scroll: Option<Axis>,
     pub passive: bool,
+    pub wheel: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -216,7 +217,15 @@ impl Ui {
         };
         self.hot = under(None);
         let rows = under(Some(Axis::X));
-        let pages = under(Some(Axis::Y));
+        // an element on top that handles the wheel itself keeps scroll views under it from scrolling along
+        let wheel_captured = pointer.is_some_and(|(x, y)| {
+            self.hits
+                .iter()
+                .rev()
+                .find(|h| (h.scroll == Some(Axis::Y) || h.wheel) && h.rect.contains(x, y))
+                .is_some_and(|h| h.wheel)
+        });
+        let pages = if wheel_captured { None } else { under(Some(Axis::Y)) };
 
         self.clicked = None;
         self.released_from = None;
@@ -709,7 +718,7 @@ mod tests {
         let mut ui = Ui::new();
         let seek = super::id("test-seek");
         let rect = Rect::new(10.0, 10.0, 100.0, 20.0);
-        ui.hits.push(super::Hit { id: seek, rect, full: rect, scroll: None, passive: false });
+        ui.hits.push(super::Hit { id: seek, rect, full: rect, scroll: None, passive: false, wheel: false });
         ui.input.moved(20.0, 20.0);
         ui.pointer_button(true);
         ui.input.moved(140.0, 35.0);
@@ -782,6 +791,38 @@ mod tests {
         ui.input.scrolled(-300.0, 0.0, false);
         ui.begin(0.2, 0.016);
         assert!(ui.went_back());
+        ui.end();
+    }
+
+    #[test]
+    fn wheel_capturing_element_blocks_scroll_views_underneath_but_not_on_top() {
+        let mut ui = Ui::new();
+        let page = super::id("page");
+        let volume = super::id("volume");
+        let popup = super::id("popup");
+        let rect = Rect::new(0.0, 0.0, 200.0, 200.0);
+        ui.scrolls.insert(page, super::Scroll { max: 500.0, ..Default::default() });
+        ui.scrolls.insert(popup, super::Scroll { max: 500.0, ..Default::default() });
+
+        // volume drawn on top of page captures both notched wheel and direct trackpad scroll so page stays put
+        ui.hits = vec![
+            super::Hit { id: page, rect, full: rect, scroll: Some(super::Axis::Y), passive: true, wheel: false },
+            super::Hit { id: volume, rect, full: rect, scroll: None, passive: false, wheel: true },
+        ];
+        ui.input.moved(50.0, 50.0);
+        ui.input.scrolled(0.0, 48.0, false);
+        ui.input.scrolled(0.0, 24.0, true);
+        ui.begin(0.1, 0.016);
+        assert_eq!(ui.scrolls[&page].target, 0.0);
+        assert_eq!(ui.scrolls[&page].offset, 0.0);
+        ui.end();
+
+        // a scrollable popup drawn on top of volume still receives both wheel and trackpad scroll normally
+        ui.hits.push(super::Hit { id: popup, rect, full: rect, scroll: Some(super::Axis::Y), passive: true, wheel: false });
+        ui.input.scrolled(0.0, 48.0, false);
+        ui.begin(0.2, 0.016);
+        assert_eq!(ui.scrolls[&popup].target, 48.0);
+        assert_eq!(ui.scrolls[&page].target, 0.0);
         ui.end();
     }
 }
