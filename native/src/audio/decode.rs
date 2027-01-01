@@ -26,11 +26,11 @@ const CHUNK: usize = 1024;
 const NEXT_READY_BYTES: usize = 192 * 1024;
 
 pub(crate) enum Command {
-    Load { buffer: Arc<StreamBuffer>, gain: f32, duration: f64, position: f64, generation: u64 },
+    Load { buffer: Arc<StreamBuffer>, gain: f32, duration: f64, position: f64, generation: u64, result: Option<Sender<bool>> },
     // the song to fade into (or follow with no gap) once this one nears its end
     Queue { buffer: Arc<StreamBuffer>, gain: f32, duration: f64 },
     Unqueue,
-    Seek(f64, Option<Sender<bool>>),
+    Seek { seconds: f64, result: Option<Sender<bool>>, generation: u64 },
     Stop,
 }
 
@@ -129,30 +129,33 @@ pub(crate) fn run(commands: Receiver<Command>, mut ring: Producer<f32>, shared: 
 impl Decoder {
     fn obey(&mut self, command: Command) {
         match command {
-            Command::Load { buffer, gain, duration, position, generation } => {
+            Command::Load { buffer, gain, duration, position, generation, result } => {
                 self.ready.clear();
                 self.fade = None;
                 self.queued = None;
                 self.current = None;
-                self.flush(0.0);
+                self.flush(position);
                 self.shared.decoded_all.store(false, Ordering::Release);
                 self.shared.ended.store(false, Ordering::Release);
+                let mut positioned = false;
                 self.current = match open(buffer.clone(), self.rate) {
                     Ok(mut session) => {
                         if position > 0.0 && !session.seek(position) {
                             if !buffer.dropped() {
                                 self.shared.fail("Couldn't start this song at the requested position.".into());
                             }
-                            return;
+                            None
+                        } else {
+                            if position > 0.0 {
+                                self.flush(position);
+                            }
+                            positioned = !self.shared.flush.load(Ordering::Acquire);
+                            if let Ok(mut slot) = self.shared.decoded.lock() {
+                                *slot = session.meta.clone();
+                            }
+                            self.shared.loaded_generation.store(generation, Ordering::Release);
+                            Some(Track { session, buffer, gain, duration, frames: (position * self.rate as f64) as u64 })
                         }
-                        if position > 0.0 {
-                            self.flush(position);
-                        }
-                        if let Ok(mut slot) = self.shared.decoded.lock() {
-                            *slot = session.meta.clone();
-                        }
-                        self.shared.loaded_generation.store(generation, Ordering::Release);
-                        Some(Track { session, buffer, gain, duration, frames: (position * self.rate as f64) as u64 })
                     }
                     // a song skipped while it was still opening goes quietly, or its error would land on the next one
                     Err(e) => {
@@ -162,6 +165,10 @@ impl Decoder {
                         None
                     }
                 };
+                if let Some(result) = result {
+                    self.shared.confirming.fetch_sub(1, Ordering::AcqRel);
+                    let _ = result.send(positioned);
+                }
             }
             Command::Queue { buffer, gain, duration } => {
                 if self.fade.is_none() {
@@ -173,7 +180,7 @@ impl Decoder {
                     self.queued = None;
                 }
             }
-            Command::Seek(seconds, result) => {
+            Command::Seek { seconds, result, generation } => {
                 // a switch the speaker hasn't reached yet happens now, so the ui and the sound agree on which song this seek is in
                 if self.shared.switch_at.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
                     self.shared.switched.store(true, Ordering::Release);
@@ -193,7 +200,9 @@ impl Decoder {
                         positioned = !self.shared.flush.load(Ordering::Acquire);
                     }
                 }
+                self.shared.seeked_generation.store(generation, Ordering::Release);
                 if let Some(result) = result {
+                    self.shared.confirming.fetch_sub(1, Ordering::AcqRel);
                     let _ = result.send(positioned);
                 }
             }

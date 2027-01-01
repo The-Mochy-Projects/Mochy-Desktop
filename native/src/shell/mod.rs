@@ -1069,9 +1069,9 @@ impl Shell {
         }
     }
 
-    // whether hidden window ticks are needed at all, only while there's a song or timer to look after
+    // whether hidden window ticks are needed at all, only while there's a song, timer or winding-down speaker to look after
     pub fn needs_background(&self) -> bool {
-        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running()
+        self.current.is_some() || self.play.want_now.is_some() || self.sleep_timer.is_running() || self.player.suspend_pending()
     }
 
     // how long the event loop can sleep before the next frame, zero for live animations, a timer for slow ticks, none when idle
@@ -1080,6 +1080,11 @@ impl Shell {
             return Some(Duration::ZERO);
         }
         if self.restricted {
+            // let a paused or stopped speaker finish its short fade-out and cork before the window goes completely idle
+            if let Some(delay) = self.player.suspend_wakeup() {
+                let slow = (self.playing() || self.sleep_timer.is_running() || self.toast.is_some()).then_some(Duration::from_secs(1));
+                return Some(slow.map_or(delay, |s| s.min(delay)));
+            }
             // while unfocused with background restriction on, skip decorative animations and tick slowly only when playing
             if self.playing() || self.sleep_timer.is_running() || self.toast.is_some() {
                 return Some(Duration::from_secs(1));
@@ -1146,6 +1151,10 @@ impl Shell {
         if self.playing() {
             // a 2px progress line moves less than a pixel every 250ms, so 4hz looks identical and keeps idle gpu near zero
             push(Duration::from_millis(250));
+        }
+        if let Some(delay) = self.player.suspend_wakeup() {
+            // wake right after the short pause fade-out or stop grace period so the audio stream corks even when nothing on screen is animating
+            push(delay);
         }
         if !self.full_open && ui.has_focus() {
             push(Duration::from_millis(500));

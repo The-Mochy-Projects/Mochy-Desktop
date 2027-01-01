@@ -689,7 +689,7 @@ impl ApplicationHandler for App {
             return;
         }
         #[cfg(target_os = "macos")]
-        r.awake.set(r.shell.playing());
+        r.awake.set(r.shell.playing() || r.shell.player.suspend_pending());
         let now = Instant::now();
         r.check_long_press(now);
         if cfg!(target_os = "linux") && !r.frame_stalled && r.redraw_pending_since.is_some_and(|at| now.saturating_duration_since(at) >= FRAME_STALL) {
