@@ -152,7 +152,7 @@ pub enum Reply {
     ModuleCopied(String),
     McpStatus(mochy_core::mcp::McpStatus),
     ArtistClip { id: String, clip: Option<PathBuf> },
-    SongAbout { song_id: String, about: mochy_core::song_about::SongAbout },
+    SongAbout { song_id: String, generation: u64, about: mochy_core::song_about::SongAbout },
     VideoStream { song_id: String, stream: Option<mochy_core::youtube::models::VideoStreamInfo> },
     LocalTracks { tracks: Vec<mochy_core::local::LocalTrack>, scanning: bool },
 }
@@ -354,7 +354,7 @@ enum Request {
     ModuleCopy(String),
     ModuleShare(Module),
     ArtistClip { id: String, url: String, high_quality: bool },
-    SongAbout(SongItem),
+    SongAbout { song: SongItem, generation: u64 },
     VideoStream { song: SongItem, high_quality: bool },
     DownloadUpdate(Release),
     McpRestart,
@@ -1407,12 +1407,13 @@ impl Backend {
                                     let clip = crate::canvas::save_clip(&innertube.http, format!("{tier}_artist_{id}"), url, side, 28).await;
                                     Some(Reply::ArtistClip { id, clip })
                                 }
-                                Request::SongAbout(song) => {
+                                Request::SongAbout { song, generation } => {
                                     let song_id = song.id.clone();
                                     let out = outgoing.clone();
                                     let wk = wake.clone();
-                                    mochy_core::song_about::load(&innertube, &song, move |about| {
-                                        if out.send(Reply::SongAbout { song_id: song_id.clone(), about }).is_ok() {
+                                    let meta_mods: Vec<_> = mods.read().await.iter().filter(|m| m.enabled && m.has_metadata()).cloned().collect();
+                                    mochy_core::song_about::load(&innertube, &song, &meta_mods, move |about| {
+                                        if out.send(Reply::SongAbout { song_id: song_id.clone(), generation, about }).is_ok() {
                                             wk();
                                         }
                                     })
@@ -1914,8 +1915,8 @@ impl Backend {
         let _ = self.requests.send(Request::ArtistClip { id: id.to_string(), url: url.to_string(), high_quality });
     }
 
-    pub fn song_about(&self, song: SongItem) {
-        let _ = self.requests.send(Request::SongAbout(song));
+    pub fn song_about(&self, song: SongItem, generation: u64) {
+        let _ = self.requests.send(Request::SongAbout { song, generation });
     }
 
     pub fn video_stream(&self, song: SongItem, high_quality: bool) {
