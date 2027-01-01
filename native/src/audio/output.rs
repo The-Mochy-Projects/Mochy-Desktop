@@ -9,14 +9,94 @@ use std::sync::Arc;
 // how many samples a pause or resume fades over, so the sound never stops or starts with a click
 const FADE_FRAMES: f32 = 480.0;
 
+enum Handle {
+    Live(cpal::Stream),
+    #[cfg(test)]
+    Mock(MockStream),
+}
+
+#[cfg(test)]
+pub(crate) struct MockStream {
+    pub on_pause: Box<dyn Fn() -> Result<(), cpal::Error> + Send>,
+    pub on_play: Box<dyn Fn() -> Result<(), cpal::Error> + Send>,
+    pub on_drop: Option<Box<dyn FnMut() + Send>>,
+}
+
+#[cfg(test)]
+impl Drop for MockStream {
+    fn drop(&mut self) {
+        if let Some(mut f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
 pub(crate) struct Output {
-    // never read, only held, since the sound stops the moment the stream is dropped
-    pub _stream: cpal::Stream,
+    stream: Handle,
+    paused: bool,
     pub rate: u32,
     pub channels: usize,
     // which device this plays on, so a change of default output can be followed
     pub device: Option<cpal::DeviceId>,
     pub device_name: Option<String>,
+}
+
+impl Output {
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self.stream, Handle::Live(_))
+    }
+
+    pub(crate) fn pause(&mut self) -> Result<(), cpal::Error> {
+        if self.paused {
+            return Ok(());
+        }
+        match &self.stream {
+            Handle::Live(stream) => stream.pause()?,
+            #[cfg(test)]
+            Handle::Mock(mock) => (mock.on_pause)()?,
+        }
+        self.paused = true;
+        Ok(())
+    }
+
+    pub(crate) fn play(&mut self) -> Result<(), cpal::Error> {
+        if !self.paused {
+            return Ok(());
+        }
+        match &self.stream {
+            Handle::Live(stream) => stream.play()?,
+            #[cfg(test)]
+            Handle::Mock(mock) => (mock.on_play)()?,
+        }
+        self.paused = false;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock(
+        rate: u32,
+        channels: usize,
+        on_pause: impl Fn() -> Result<(), cpal::Error> + Send + 'static,
+        on_play: impl Fn() -> Result<(), cpal::Error> + Send + 'static,
+        on_drop: impl FnMut() + Send + 'static,
+    ) -> Self {
+        Self {
+            stream: Handle::Mock(MockStream {
+                on_pause: Box::new(on_pause),
+                on_play: Box::new(on_play),
+                on_drop: Some(Box::new(on_drop)),
+            }),
+            paused: false,
+            rate,
+            channels,
+            device: None,
+            device_name: Some("Mock output".into()),
+        }
+    }
 }
 
 // a speaker someone can pick, its id as text so it keeps in the settings, and its name
@@ -112,12 +192,21 @@ fn open_on(device: &cpal::Device, shared: Arc<Shared>, make_ring: &mut impl FnMu
             shared.flush.store(false, Ordering::Release);
         }
         let frames = out.len() / ch;
+        // while a seek is in flight, hold silence without touching the ring so pre-seek samples never leak through
+        if shared.seeked_generation.load(Ordering::Acquire) != shared.seek_generation.load(Ordering::Acquire) {
+            out.fill(0.0);
+            level = 0.0;
+            shared.theme_audio.store(0, Ordering::Relaxed);
+            meters = [0.0; 4];
+            return;
+        }
         let paused = shared.paused.load(Ordering::Acquire);
         // a paused speaker that has already faded out takes nothing from the ring, so the song waits where it was
         if paused && level <= 0.0 {
             out.fill(0.0);
             shared.theme_audio.store(0, Ordering::Relaxed);
             meters = [0.0; 4];
+            shared.silent_callbacks.fetch_add(1, Ordering::AcqRel);
             return;
         }
         let target_gain = f32::from_bits(shared.gain.load(Ordering::Acquire));
@@ -177,6 +266,15 @@ fn open_on(device: &cpal::Device, shared: Arc<Shared>, make_ring: &mut impl FnMu
         }
         equalizer.process(&shared.eq, &mut out[..n]);
         out[n..].fill(0.0);
+        if n == 0 {
+            // an entire callback of silence leaves nothing left to fade out, so pausing or stopping can cork the stream right away
+            level = 0.0;
+            shared.theme_audio.store(0, Ordering::Relaxed);
+            meters = [0.0; 4];
+            shared.silent_callbacks.fetch_add(1, Ordering::AcqRel);
+        } else {
+            shared.silent_callbacks.store(0, Ordering::Release);
+        }
         gain = target_gain;
         // the next song starts somewhere in these frames, and from there on the position counts it
         let switch_at = shared.switch_at.load(Ordering::Acquire);
@@ -196,6 +294,10 @@ fn open_on(device: &cpal::Device, shared: Arc<Shared>, make_ring: &mut impl FnMu
     // a device unplugged or switched off ends the stream, and the player rebuilds it on the next frame
     let lost = shared.clone();
     let errors = move |e: cpal::Error| {
+        // on ALSA, pausing the handle from the UI thread can race an in-flight writei() and report EBADFD (BackendError)
+        if lost.stream_paused.load(Ordering::Acquire) && e.kind() == cpal::ErrorKind::BackendError {
+            return;
+        }
         crate::diag::log(&format!("sound output stream error: {e}"));
         lost.lost.store(true, Ordering::Release);
     };
@@ -204,5 +306,5 @@ fn open_on(device: &cpal::Device, shared: Arc<Shared>, make_ring: &mut impl FnMu
         .map_err(|e| refused(device, "open", e, "Couldn't open the sound output. Check your speakers or headphones."))?;
     stream.play().map_err(|e| refused(device, "start", e, "Couldn't start the sound output. Check your speakers or headphones."))?;
     let device_name = device.description().ok().map(|d| d.name().to_string());
-    Ok(Output { _stream: stream, rate, channels, device: device.id().ok(), device_name })
+    Ok(Output { stream: Handle::Live(stream), paused: false, rate, channels, device: device.id().ok(), device_name })
 }
