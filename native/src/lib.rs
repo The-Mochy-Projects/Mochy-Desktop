@@ -362,6 +362,14 @@ struct TrayWindow {
     maximized: bool,
 }
 
+#[cfg(any(target_os = "linux", windows))]
+impl TrayWindow {
+    // Wayland doesn't report minimisation. Only treat a stalled window as hidden once it also lost focus.
+    fn is_showing(&self, minimized: bool, focused: bool, frame_stalled: bool) -> bool {
+        !self.hidden && !minimized && (focused || !frame_stalled)
+    }
+}
+
 // where a finger went down and was last seen, how fast it was going, and whether it has turned into a scroll or a long press
 #[derive(Clone, Copy)]
 struct Finger {
@@ -451,8 +459,6 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => {
                 r.focused = focused;
                 if focused {
-                    #[cfg(any(target_os = "linux", windows))]
-                    r.shell.set_tray_window_visible(true);
                     r.unfocused_since = None;
                     r.surface_occluded = false;
                     r.os_occluded = false;
@@ -694,6 +700,8 @@ impl ApplicationHandler for App {
         r.check_long_press(now);
         if cfg!(target_os = "linux") && !r.frame_stalled && r.redraw_pending_since.is_some_and(|at| now.saturating_duration_since(at) >= FRAME_STALL) {
             r.frame_stalled = true;
+            // A tray click may have woken us for the missing frame. Poll it once even when playback is idle.
+            r.dirty = true;
         }
         r.sync_background_state();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -892,6 +900,8 @@ impl Running {
 
     // keeps background restriction in step with visibility and focus across windows, linux and macos
     fn sync_background_state(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        self.shell.set_tray_window_visible(self.tray.is_showing(self.minimized, self.focused, self.frame_stalled));
         if self.is_hidden() {
             self.shell.set_hidden(true);
             if !self.bg_trimmed && self.shell.background_restriction() {
@@ -1291,6 +1301,8 @@ impl Running {
     fn hide_to_tray(&mut self) {
         let Some(window) = self.window.take() else { return };
         self.remember_window(&window);
+        // The old surface can disappear before winit sends CursorLeft.
+        self.ui.input.left();
         self.edge = None;
         self.chrome_pressed = None;
         self.modifiers = ModifiersState::empty();
@@ -1312,7 +1324,6 @@ impl Running {
             self.window = Some(window);
         }
         self.sync_background_state();
-        self.shell.set_tray_window_visible(false);
     }
 
     // brings the window back from the tray or a minimise, building a new one where wayland's had to go
@@ -1380,7 +1391,6 @@ impl Running {
         self.frame_stalled = false;
         self.redraw_pending_since = None;
         self.sync_background_state();
-        self.shell.set_tray_window_visible(true);
         self.dirty = true;
         self.queue_redraw();
     }
@@ -2114,6 +2124,22 @@ fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode
         .find(|m| caps.alpha_modes.contains(m))
         .or_else(|| caps.alpha_modes.first().copied())
         .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tray_window_tests {
+    use super::TrayWindow;
+
+    #[test]
+    fn tray_click_restores_minimized_windows_but_focus_loss_alone_does_not_hide_them() {
+        let tray = TrayWindow::default();
+        assert!(!tray.is_showing(true, false, false));
+        assert!(!tray.is_showing(false, false, true));
+        assert!(tray.is_showing(false, false, false));
+        assert!(tray.is_showing(false, true, true));
+        let hidden = TrayWindow { hidden: true, ..Default::default() };
+        assert!(!hidden.is_showing(false, true, false));
+    }
 }
 
 #[cfg(test)]

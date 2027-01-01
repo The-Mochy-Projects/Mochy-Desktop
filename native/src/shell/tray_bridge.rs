@@ -80,6 +80,9 @@ impl Shell {
     }
 
     pub fn set_tray_window_visible(&mut self, visible: bool) {
+        if self.tray.window_visible == visible {
+            return;
+        }
         self.tray.window_visible = visible;
         self.sync_tray();
     }
