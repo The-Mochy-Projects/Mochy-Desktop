@@ -1,0 +1,64 @@
+# builds the android apk from any version of Mochy Desktop: it takes that version's code from the original repo and adds the android changes from mods/apply.py
+name: Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Version of Mochy Desktop to build, a tag or branch of ryukeicii/Mochy-Desktop"
+        required: true
+        default: "v2.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the original Mochy Desktop
+        uses: actions/checkout@v4
+        with:
+          repository: ryukeicii/Mochy-Desktop
+          ref: ${{ inputs.ref }}
+          path: src
+
+      - name: Checkout this repo's own files
+        uses: actions/checkout@v4
+        with:
+          path: mods
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/native
+          key: aarch64-linux-android
+
+      - name: Install the Android platform and ImageMagick
+        shell: bash
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick
+
+      - name: Add the android changes
+        run: python3 mods/mods/apply.py src mods
+
+      - name: Build the APK
+        shell: bash
+        working-directory: src
+        run: bash scripts/build-android.sh --release
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: src/dist/Mochy-Native-*-arm64.apk
+          if-no-files-found: error

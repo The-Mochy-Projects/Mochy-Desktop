@@ -102,6 +102,15 @@ pub(crate) fn pick_file_now(_title: &str, _kind: &str, _extensions: &[&str]) -> 
 pub(crate) async fn pick_folder(_title: &str) -> Option<PathBuf> {
     None
 }
+#[cfg(target_os = "android")]
+pub(crate) fn android_music_folders() -> Vec<PathBuf> {
+    let p = PathBuf::from("/storage/emulated/0/Music/exteraGram");
+    if std::fs::read_dir(&p).is_ok() {
+        vec![p]
+    } else {
+        Vec::new()
+    }
+}
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) async fn save_file(_title: &str, _name: &str, _kind: &str, _extensions: &[&str]) -> Option<PathBuf> {

@@ -1044,11 +1044,29 @@ impl Backend {
                                 }
                                 Request::LocalTracks => Some(Reply::LocalTracks { tracks: local.all().await, scanning: false }),
                                 Request::PickMusicFolder => {
-                                    if let Some(folder) = crate::system::pick_folder("Add a music folder").await {
-                                        let path = folder.to_string_lossy().into_owned();
+                                    // android has no folder dialog, so it adds the usual music folders instead
+                                    #[cfg(target_os = "android")]
+                                    let picked: Vec<std::path::PathBuf> = crate::system::android_music_folders();
+                                    #[cfg(not(target_os = "android"))]
+                                    let picked: Vec<std::path::PathBuf> = crate::system::pick_folder("Add a music folder").await.into_iter().collect();
+                                    #[cfg(target_os = "android")]
+                                    {
+                                        if picked.is_empty() {
+                                            let _ = outgoing.send(Reply::Toast("Can't read your music folders. Open Android Settings > Apps > Mochy Native > Permissions and allow Music and audio.".into()));
+                                            wake();
+                                        }
+                                    }
+                                    {
                                         let mut s = library.get_settings().await;
-                                        if !s.shared_folders.contains(&path) {
-                                            s.shared_folders.push(path);
+                                        let mut added = false;
+                                        for folder in picked {
+                                            let path = folder.to_string_lossy().into_owned();
+                                            if !s.shared_folders.contains(&path) {
+                                                s.shared_folders.push(path);
+                                                added = true;
+                                            }
+                                        }
+                                        if added {
                                             let saved = library.update_settings(s).await?;
                                             let _ = outgoing.send(Reply::Settings(saved.clone()));
                                             let _ = outgoing.send(Reply::LocalTracks { tracks: local.all().await, scanning: true });

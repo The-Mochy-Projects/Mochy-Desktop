@@ -272,7 +272,23 @@ fn os_scan_roots() -> Vec<PathBuf> {
             }
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        roots.push(PathBuf::from("/storage/emulated/0"));
+        if let Ok(entries) = fs::read_dir("/storage") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == "emulated" || name == "self" {
+                    continue;
+                }
+                let p = entry.path();
+                if p.is_dir() {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android")))]
     {
         if let Some(audio) = dirs::audio_dir() {
             roots.push(audio);

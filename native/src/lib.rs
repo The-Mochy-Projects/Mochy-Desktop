@@ -830,6 +830,12 @@ impl Running {
             shell.start_smtc(window_hwnd(&window));
             shell
         };
+        #[cfg(target_os = "android")]
+        let shell = {
+            let mut shell = shell;
+            shell.start_android_media();
+            shell
+        };
         Ok(Self {
             window: Some(window),
             surface: Some(surface),

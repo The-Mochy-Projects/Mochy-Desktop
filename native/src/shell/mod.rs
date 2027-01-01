@@ -31,6 +31,8 @@ pub(crate) mod romanize;
 pub(crate) mod settings;
 #[cfg(target_os = "windows")]
 mod smtc_bridge;
+#[cfg(target_os = "android")]
+mod android_bridge;
 mod settings_integrations;
 mod settings_modules;
 mod module_theme;
@@ -258,6 +260,8 @@ pub struct Shell {
     mpris: mpris_bridge::MprisState,
     #[cfg(target_os = "windows")]
     smtc: smtc_bridge::SmtcState,
+        #[cfg(target_os = "android")]
+    android_media: android_bridge::AndroidMediaState,
     #[cfg(any(target_os = "linux", windows))]
     tray: tray_bridge::TrayState,
 }
@@ -441,6 +445,8 @@ impl Shell {
             mpris: mpris_bridge::MprisState::default(),
             #[cfg(target_os = "windows")]
             smtc: smtc_bridge::SmtcState::default(),
+                        #[cfg(target_os = "android")]
+            android_media: android_bridge::AndroidMediaState::default(),
             #[cfg(any(target_os = "linux", windows))]
             tray: tray_bridge::TrayState::default(),
         })
@@ -557,6 +563,8 @@ impl Shell {
         self.poll_tray();
         #[cfg(target_os = "windows")]
         self.poll_smtc();
+                #[cfg(target_os = "android")]
+        self.poll_android_media();
         // compile the full player's warp and lyrics bloom shaders only once they're actually needed
         if self.warp.is_none() && (self.full_open || self.full_progress.is_some()) {
             if let Ok(shader) = renderer.shader(gpu, include_str!("../shaders/warp.agsl")) {
@@ -928,6 +936,8 @@ impl Shell {
         self.poll_tray();
         #[cfg(target_os = "windows")]
         self.poll_smtc();
+                #[cfg(target_os = "android")]
+        self.poll_android_media();
         let replies: Vec<Reply> = self.backend.replies().collect();
         for reply in replies {
             self.take_reply(reply);
@@ -942,6 +952,8 @@ impl Shell {
         self.sync_tray();
         #[cfg(target_os = "windows")]
         self.sync_smtc();
+                #[cfg(target_os = "android")]
+        self.sync_android_media();
     }
 
     // the window was covered, minimised or shown again, and animated covers rest while nobody can see them
@@ -1430,6 +1442,8 @@ impl Shell {
         self.sync_tray();
         #[cfg(target_os = "windows")]
         self.sync_smtc();
+                #[cfg(target_os = "android")]
+        self.sync_android_media();
     }
 
     // the page in the box the look gives it, with whatever the look puts over its top edge

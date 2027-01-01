@@ -67,11 +67,36 @@ else
 fi
 "$TOOLS/llvm-strip" --strip-unneeded -o "$STAGE/lib/arm64-v8a/libmochy_native.so" "$LIB"
 
+# the icons on the media notification, white vector shapes drawn here so they need no files of their own
+mkdir -p "$STAGE/res/drawable"
+vector_icon() {
+  cat > "$STAGE/res/drawable/$1.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFFFF" android:pathData="$2" />
+</vector>
+XML
+}
+vector_icon ic_play "M8,5v14l11,-7z"
+vector_icon ic_pause "M6,19h4V5H6v14zM14,5v14h4V5h-4z"
+vector_icon ic_next "M6,18l8.5,-6L6,6v12zM16,6v12h2V6h-2z"
+vector_icon ic_previous "M6,6h2v12H6zM9.5,12l8.5,6V6z"
+vector_icon ic_like_off "M16.5,3c-1.74,0 -3.41,0.81 -4.5,2.09C10.91,3.81 9.24,3 7.5,3 4.42,3 2,5.42 2,8.5c0,3.78 3.4,6.86 8.55,11.54L12,21.35l1.45,-1.32C18.6,15.36 22,12.28 22,8.5 22,5.42 19.58,3 16.5,3zM12.1,18.55l-0.1,0.1 -0.1,-0.1C7.14,14.24 4,11.39 4,8.5 4,6.5 5.5,5 7.5,5c1.54,0 3.04,0.99 3.57,2.36h1.87C13.46,5.99 14.96,5 16.5,5c2,0 3.5,1.5 3.5,3.5 0,2.89 -3.14,5.74 -7.9,10.05z"
+vector_icon ic_like_on "M12,21.35l-1.45,-1.32C5.4,15.36 2,12.28 2,8.5 2,5.42 4.42,3 7.5,3c1.74,0 3.41,0.81 4.5,2.09C13.09,3.81 14.76,3 16.5,3 19.58,3 22,5.42 22,8.5c0,3.78 -3.4,6.86 -8.55,11.54L12,21.35z"
+vector_icon ic_stat_note "M12,3v10.55c-0.59,-0.34 -1.27,-0.55 -2,-0.55 -2.21,0 -4,1.79 -4,4s1.79,4 4,4 4,-1.79 4,-4V7h4V3h-6z"
+
+# the media notification's java: the activity that asks for permissions and the service behind the notification, compiled to a dex the apk carries
+echo "Compiling the media notification..."
+mkdir -p "$STAGE/classes" "$STAGE/dex"
+javac --release 8 -classpath "$PLATFORM" -d "$STAGE/classes" $(find native/android/java -name '*.java')
+"$BUILD_TOOLS/d8" --release --min-api "$API" --lib "$PLATFORM" --output "$STAGE/dex" $(find "$STAGE/classes" -name '*.class')
+
 echo "Packaging the apk..."
 "$BUILD_TOOLS/aapt2" compile --dir "$STAGE/res" -o "$STAGE/res.zip"
 "$BUILD_TOOLS/aapt2" link -o "$STAGE/base.apk" -I "$PLATFORM" --manifest native/android/AndroidManifest.xml \
   -R "$STAGE/res.zip" --version-code "$VERSION_CODE" --version-name "$VERSION"
 (cd "$STAGE" && zip -q base.apk lib/arm64-v8a/libmochy_native.so)
+(cd "$STAGE/dex" && zip -q ../base.apk classes.dex)
 "$BUILD_TOOLS/zipalign" -p -f 4 "$STAGE/base.apk" "$STAGE/aligned.apk"
 
 mkdir -p dist
