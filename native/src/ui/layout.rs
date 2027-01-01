@@ -60,6 +60,7 @@ pub struct El<'a> {
     children: Vec<El<'a>>,
     id: Option<Id>,
     passive: bool,
+    wheel: bool,
     scroll: Option<(Id, Axis)>,
     // a vertical scroll view shows a scrollbar unless it scrolls itself or has no room for one
     scrollbar: bool,
@@ -71,7 +72,7 @@ pub struct El<'a> {
 // every box is relatively positioned, so an absolute child sits against its own parent
 pub fn div<'a>() -> El<'a> {
     let style = Style { position: Position::Relative, ..Style::default() };
-    El { style, look: Look::default(), content: Content::None, children: Vec::new(), id: None, passive: false, scroll: None, scrollbar: true, bar_clear: (0.0, 0.0), layer: None }
+    El { style, look: Look::default(), content: Content::None, children: Vec::new(), id: None, passive: false, wheel: false, scroll: None, scrollbar: true, bar_clear: (0.0, 0.0), layer: None }
 }
 
 // a row with its children centred across it, the way nearly every row is set up
@@ -384,6 +385,12 @@ impl<'a> El<'a> {
         self
     }
 
+    // handles vertical wheel input itself so scroll views underneath don't scroll along (requires .id() or .sensor())
+    pub fn capture_wheel(mut self) -> Self {
+        self.wheel = true;
+        self
+    }
+
     // scrolls its children up and down, the wheel landing on whichever scroll view is under the pointer
     pub fn scroll_y(mut self, id: Id) -> Self {
         self.scroll = Some((id, Axis::Y));
@@ -562,7 +569,7 @@ impl Engine {
         }
 
         if let Some(id) = el.id {
-            hits.push(Hit { id, rect: visible, full: placed, scroll: None, passive: el.passive });
+            hits.push(Hit { id, rect: visible, full: placed, scroll: None, passive: el.passive, wheel: el.wheel });
         }
         let mut child_origin = (rect.x, rect.y);
         if let Some((id, axis)) = el.scroll {
@@ -574,7 +581,7 @@ impl Engine {
                 Axis::Y => child_origin.1 -= state.offset,
                 Axis::X => child_origin.0 -= state.offset,
             }
-            hits.push(Hit { id, rect: visible, full: placed, scroll: Some(axis), passive: true });
+            hits.push(Hit { id, rect: visible, full: placed, scroll: Some(axis), passive: true, wheel: false });
         }
         let inner_clip = if look.clip { visible } else { clip };
         if !look.clip || !visible.is_empty() {
@@ -640,7 +647,7 @@ fn paint_scrollbar(p: &mut Painter<'_>, hits: &mut Vec<Hit>, id: Id, state: &mut
 
     let strip = Rect::new(rect.x + rect.w - BAR_HIT, top, BAR_HIT, len).intersect(&visible);
     if !strip.is_empty() {
-        hits.push(Hit { id: scrollbar_id(id), rect: strip, full: strip, scroll: None, passive: false });
+        hits.push(Hit { id: scrollbar_id(id), rect: strip, full: strip, scroll: None, passive: false, wheel: false });
     }
 }
 
