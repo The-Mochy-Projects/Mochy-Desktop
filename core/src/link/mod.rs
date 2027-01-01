@@ -7,7 +7,7 @@ pub mod http;
 pub mod mdns;
 pub mod snapshot;
 
-use crate::library::{AppSettings, IncomingChanges, Library, LocalPlaylist, RemoteLibrary};
+use crate::library::{AppSettings, IncomingChanges, Library, LocalPlaylist, RemoteLibrary, RemotePlaylist};
 use crate::local::LocalMusic;
 use crate::youtube::models::{AlbumRef, ArtistRef, SongItem};
 use http::{Request, Response};
@@ -130,6 +130,27 @@ pub struct PairedDevice {
     // the newest of its plays already counted here
     #[serde(default)]
     pub events_mark: i64,
+    // its copies of this computer's playlists as last read there, so a change made there is told from one made here
+    #[serde(default)]
+    pub copies: HashMap<String, PlaylistCopy>,
+    #[serde(default)]
+    pub playlist_rows: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistCopy {
+    pub name: String,
+    pub songs: Vec<String>,
+    // sent since, which the phone should have by now but hasn't shown yet
+    pub sent: Vec<String>,
+}
+
+impl PlaylistCopy {
+    // whether the playlist still has the songs the copy had
+    fn matches(&self, p: &LocalPlaylist) -> bool {
+        self.sent.is_empty() && self.songs == p.song_ids
+    }
 }
 
 // the same device as the window sees it, without its key
@@ -1780,6 +1801,8 @@ impl LinkHub {
             mirror_library: true,
             pushed_seq: 0,
             events_mark: 0,
+            copies: HashMap::new(),
+            playlist_rows: 0,
         })
         .await;
         let pair_hello = json!({
@@ -1840,6 +1863,8 @@ impl LinkHub {
                     mirror_library: old.mirror_library,
                     pushed_seq: 0,
                     events_mark: old.events_mark,
+                    copies: old.copies.clone(),
+                    playlist_rows: old.playlist_rows,
                     last_sync_at: 0,
                     ..fresh
                 },
@@ -1937,6 +1962,8 @@ impl LinkHub {
             mirror_library: true,
             pushed_seq: 0,
             events_mark: 0,
+            copies: HashMap::new(),
+            playlist_rows: 0,
         };
         self.save_paired(device).await;
         self.mark_live(&id, &peer.host, port, None).await;
@@ -2120,6 +2147,11 @@ impl LinkHub {
         };
         let ours = head > device.pushed_seq || lists_changed;
         let came_back = self.returned.lock().await.remove(id);
+        // a sync that failed is tried again after the same gap, not on every heartbeat
+        let tried = self.sync_status.read().await.get(id).map_or(0, |s| s.at);
+        if !came_back && now_ms() - tried <= MIN_SYNC_GAP_MS {
+            return;
+        }
         if came_back || device.last_sync_at == 0 || since > AUTO_SYNC_GAP_MS || ((lib_changed || rev_changed || ours) && since > MIN_SYNC_GAP_MS) {
             let _ = self.sync(id).await;
         }
@@ -2132,7 +2164,7 @@ impl LinkHub {
         self.changed();
     }
 
-    // sends what happened here, then takes the device's library and its list of song files, as far as each side allows
+    // takes the device's library, then sends what happened here and takes its list of song files, as far as each side allows
     pub async fn sync(&self, id: &str) -> Result<String, String> {
         {
             let mut busy = self.syncing.lock().await;
@@ -2180,26 +2212,9 @@ impl LinkHub {
         self.sync_profile_from_peer(id, &base, &live.key, live.user.as_deref(), live.avatar.as_deref(), false).await;
 
         if device.mirror_library {
-            // push first, so what was liked here is already there when its library comes back
-            let (entries, songs, head) = self.library.journal_since(device.pushed_seq).await;
+            // its library comes first: what was added there to its copies of this computer's playlists has to be here before they're
+            // sent again, since sending them replaces the copies, and a push that fails doesn't keep its playlists from showing up
             let first = device.last_sync_at == 0;
-            let extra = if first { self.library.all_liked().await } else { Vec::new() };
-            let playlists = self.library.own_playlists().await;
-            let list_mark = playlists_mark(&playlists);
-            if !entries.is_empty() || !extra.is_empty() || !playlists.is_empty() {
-                let body = snapshot::changes_body(&entries, &songs, &extra, &playlists, device.kind != KIND);
-                let sent = self.signed(&self.client, format!("{}/changes", base), (&live.id, &live.key), Some(&body)).send().await;
-                match sent {
-                    Ok(r) if r.status().is_success() => {
-                        self.pushed_lists.write().await.insert(id.to_string(), list_mark);
-                        summary.push(format!("sent {} changes", entries.len() + extra.len()));
-                    }
-                    Ok(r) if r.status().as_u16() == 403 => {}
-                    _ => return Err(format!("Couldn't send changes to {}", device.name)),
-                }
-            }
-            self.with_device(id, |d| d.pushed_seq = head).await;
-
             // a first sync brings a year of plays over for the stats, later ones only what's new
             let window = if first { 365 } else { 120 };
             let events_since = device.events_mark.max(now_ms() - window * 86_400_000);
@@ -2251,11 +2266,22 @@ impl LinkHub {
                         }
                     }
                 }
+                let echo = copy_id(self.id(), "");
+                let copies: Vec<RemotePlaylist> = remote.playlists.iter().filter(|p| p.id.starts_with(&echo)).cloned().collect();
+                // only from the phone itself, a backup of it may be older than what was last changed here
+                self.take_copies(&device, &remote, &copies).await?;
                 let (songs, liked, lists) = self.take_library(&device, remote).await?;
+                self.emit("library://changed", Value::Null);
+                let sent = self.push_changes(&device, &live, first, &copies).await?;
+                if sent > 0 {
+                    summary.push(format!("sent {} changes", sent));
+                }
                 summary.push(format!("{} likes, {} playlists", liked, lists));
                 self.pull_files(id, &base, &live.key, Some(&songs)).await;
             } else {
+                // it isn't sharing its library, and then it drops changes sent to it too, so they wait here
                 self.pull_files(id, &base, &live.key, None).await;
+                return Ok(summary.join(", "));
             }
         } else {
             self.pull_files(id, &base, &live.key, None).await;
@@ -2266,11 +2292,98 @@ impl LinkHub {
         Ok(summary.join(", "))
     }
 
+    // sends the likes, plays and playlists from here the device hasn't heard of, which count as heard only once it took them
+    async fn push_changes(&self, device: &PairedDevice, live: &LiveDevice, first: bool, copies: &[RemotePlaylist]) -> Result<usize, String> {
+        let (entries, songs, head) = self.library.journal_since(device.pushed_seq).await;
+        let extra = if first { self.library.all_liked().await } else { Vec::new() };
+        let playlists = self.library.own_playlists().await;
+        let list_mark = playlists_mark(&playlists);
+        // copies that already match are left alone, and so are all of them when this computer's playlists are gone with its library
+        let same = self.has_same_lists(&playlists, copies) || (playlists.is_empty() && head < device.pushed_seq);
+        if !entries.is_empty() || !extra.is_empty() || !same {
+            let mut body = snapshot::changes_body(&entries, &songs, &extra, &playlists, device.kind != KIND);
+            if same {
+                body["playlists"] = Value::Null;
+            }
+            let sent = self.signed(&self.client, format!("{}/changes", live.base()), (&live.id, &live.key), Some(&body)).send().await;
+            let problem = match sent {
+                Ok(r) if r.status().is_success() => None,
+                Ok(r) => Some(r.status().to_string()),
+                Err(e) => Some(e.without_url().to_string()),
+            };
+            if let Some(problem) = problem {
+                self.note(format!("couldn't send {} changes and {} playlists to {}: {problem}", entries.len() + extra.len(), playlists.len(), device.id));
+                return Err(format!("Couldn't send changes to {}", device.name));
+            }
+        }
+        self.pushed_lists.write().await.insert(device.id.clone(), list_mark);
+        self.with_device(&device.id, |d| {
+            d.pushed_seq = head;
+            d.copies.retain(|id, _| playlists.iter().any(|(p, _)| p.id == *id));
+            for (p, songs) in &playlists {
+                let copy = d.copies.entry(p.id.clone()).or_default();
+                copy.name = p.name.clone();
+                (copy.songs, copy.sent) = songs.iter().map(|s| s.id.clone()).partition(|id| copy.songs.contains(id));
+            }
+        })
+        .await;
+        Ok(entries.len() + extra.len())
+    }
+
+    // whether the device's copies already say what this computer's playlists do
+    fn has_same_lists(&self, playlists: &[(LocalPlaylist, Vec<SongItem>)], copies: &[RemotePlaylist]) -> bool {
+        copies.len() == playlists.len()
+            && playlists.iter().all(|(p, songs)| {
+                let id = copy_id(self.id(), &p.id);
+                copies.iter().any(|c| c.id == id && c.name == p.name && c.song_ids.iter().eq(songs.iter().map(|s| &s.id)))
+            })
+    }
+
+    // what was done on the device to its copies of this computer's playlists is done to the playlists themselves
+    async fn take_copies(&self, device: &PairedDevice, remote: &RemoteLibrary, copies: &[RemotePlaylist]) -> Result<(), String> {
+        // with a library put back from a backup, there or here, there's nothing to compare with and both sides are added together
+        let carried_on = remote.playlist_rows >= device.playlist_rows && self.library.journal_head().await >= device.pushed_seq;
+        // an upload still waiting in the phone's cloud can bring an older copy back, so what's missing there wasn't always taken out
+        let only_add = {
+            let state = self.cloud.lock().await;
+            !state.lists.is_empty() && state.account.as_ref().is_some_and(|a| a.from == device.id)
+        };
+        self.library
+            .change_playlists(&remote.songs, |lists| {
+                lists.retain_mut(|p| {
+                    let last = device.copies.get(&p.id).filter(|_| carried_on);
+                    match copies.iter().find(|c| c.id == copy_id(self.id(), &p.id)) {
+                        Some(copy) => {
+                            merge_copy(p, copy, last.unwrap_or(&PlaylistCopy::default()), only_add);
+                            true
+                        }
+                        // deleted there, and gone here too unless it was changed here since
+                        None => only_add || !last.is_some_and(|last| last.name == p.name && last.matches(p)),
+                    }
+                });
+            })
+            .await?;
+        self.with_device(&device.id, |d| {
+            d.playlist_rows = remote.playlist_rows;
+            for copy in copies {
+                let id = copy.id.trim_start_matches(&copy_id(self.id(), ""));
+                d.copies.insert(id.to_string(), PlaylistCopy { name: copy.name.clone(), songs: copy.song_ids.clone(), sent: Vec::new() });
+            }
+        })
+        .await;
+        Ok(())
+    }
+
     // a phone's library folded into this one, over the wi-fi or out of its cloud backup, its plays counted only once
     async fn take_library(&self, device: &PairedDevice, mut remote: RemoteLibrary) -> Result<(HashMap<String, SongItem>, usize, usize), String> {
+        // a like or unlike from here the device hasn't heard of yet isn't undone by what its library still says
+        let (waiting, _, _) = self.library.journal_since(device.pushed_seq).await;
+        let waiting: HashSet<&str> = waiting.iter().filter(|e| e.kind != "play").map(|e| e.song_id.as_str()).collect();
+        remote.liked.retain(|(id, _)| !waiting.contains(id.as_str()));
+        remote.known.retain(|id| !waiting.contains(id.as_str()));
         // the phone's copies of this computer's own playlists aren't brought back as if they were the phone's
         let echo = format!("pc:{}:", self.id());
-        remote.playlists.retain(|p| !p.id.starts_with(&echo));
+        remote.playlists.retain(|p| !p.id.starts_with(&echo) && !p.song_ids.is_empty());
         // on the clock the device writes its own plays with, so the next read asks only for what came after it
         let newest = remote.events_mark.unwrap_or(device.events_mark);
         let songs = remote.songs.clone();
@@ -2970,6 +3083,9 @@ impl LinkHub {
             if !entries.is_empty() || lists != state.lists {
                 // only what changed since the last upload, so the phone takes each one once and in order
                 let mut body = snapshot::changes_body(&entries, &songs, &[], &playlists, true);
+                if lists == state.lists {
+                    body["playlists"] = Value::Null;
+                }
                 body["from"] = json!(self.me);
                 body["head"] = json!(head);
                 let name = format!("mochy-computer-{}-{}.json", self.me, chrono::Utc::now().format("%Y%m%d-%H%M%S"));
@@ -3070,6 +3186,26 @@ fn cloud_label_of(state: &CloudState, devices: &[PairedDevice]) -> Option<String
     let kind = if account.kind == "WebDav" { "WebDAV" } else { account.kind.as_str() };
     let phone = devices.iter().find(|d| d.id == account.from).map(|d| d.name.as_str()).unwrap_or("your phone");
     Some(format!("Keeps in step with {phone} through {kind} while you're apart"))
+}
+
+// what a phone calls its copy of one of this computer's playlists
+fn copy_id(me: &str, list: &str) -> String {
+    format!("pc:{me}:{list}")
+}
+
+// brings a device's copy and this computer's playlist together, last being the copy as it was read before. one not changed here since
+// becomes the copy, otherwise songs added or taken out on either side all count and this computer's name and order stay
+fn merge_copy(p: &mut LocalPlaylist, copy: &RemotePlaylist, last: &PlaylistCopy, only_add: bool) {
+    if !only_add && p.name == last.name {
+        p.name = copy.name.clone();
+    }
+    if !only_add && last.matches(p) {
+        p.song_ids = copy.song_ids.clone();
+        return;
+    }
+    let added: Vec<String> = copy.song_ids.iter().filter(|id| ![&p.song_ids, &last.songs, &last.sent].iter().any(|ids| ids.contains(id))).cloned().collect();
+    p.song_ids.retain(|id| only_add || copy.song_ids.contains(id) || !last.songs.contains(id));
+    p.song_ids.extend(added);
 }
 
 // a short sum of this computer's playlists, so one renamed, reordered or recoved is uploaded even with no likes or plays since
@@ -3295,6 +3431,444 @@ mod tests {
         mirror.playing = false;
         hub.update_player(mirror).await;
         assert_eq!(hub.now_json(None).await["playing"], false);
+    }
+
+    fn plain_song(id: &str) -> SongItem {
+        serde_json::from_value(json!({ "id": id, "title": id, "artists": [], "thumbnail": "", "explicit": false })).unwrap()
+    }
+
+    // a phone with a real library database that takes /changes the way the android app does: a "playlists" list replaces
+    // every copy it keeps of this computer's playlists, songs and all, and without one the copies are left alone
+    struct FakePhone {
+        hub: Arc<LinkHub>,
+        id: &'static str,
+        db: PathBuf,
+        // what /changes answers, 200 takes them
+        answer: Arc<AtomicI32>,
+        bodies: Arc<Mutex<Vec<Value>>>,
+        _server: http::Server,
+    }
+
+    impl FakePhone {
+        async fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("mochy-link-sync-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self::paired_with(LinkHub::new(Library::open(dir.join("Library.json")), LocalMusic::new(&dir)), "android").await
+        }
+
+        // another phone paired with the same computer
+        async fn paired_with(hub: Arc<LinkHub>, id: &'static str) -> Self {
+            let db = hub.library.data_dir().join(format!("{id}.db"));
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE song (id TEXT PRIMARY KEY, title TEXT, duration INTEGER, thumbnailUrl TEXT, albumId TEXT, albumName TEXT,
+                       explicit INTEGER DEFAULT 0, liked INTEGER DEFAULT 0, likedDate INTEGER, isLocal INTEGER DEFAULT 0);
+                     CREATE TABLE playlist (id TEXT PRIMARY KEY, name TEXT);
+                     CREATE TABLE playlist_song_map (id INTEGER PRIMARY KEY AUTOINCREMENT, playlistId TEXT, songId TEXT, position INTEGER);",
+                )
+                .unwrap();
+            let (answer, bodies) = (Arc::new(AtomicI32::new(200)), Arc::new(Mutex::new(Vec::new())));
+            let (phone, status, seen, prefix) = (db.clone(), answer.clone(), bodies.clone(), format!("pc:{}:", hub.id()));
+            let server = http::Server::start(0, Arc::new(move |req| {
+                let (phone, status, seen, prefix) = (phone.clone(), status.clone(), seen.clone(), prefix.clone());
+                Box::pin(async move {
+                    match req.path.as_str() {
+                        "/library" => {
+                            let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                            std::io::Write::write_all(&mut zip, &std::fs::read(&phone).unwrap()).unwrap();
+                            Response::bytes(zip.finish().unwrap(), "application/x-mochy-library+gzip")
+                        }
+                        "/changes" => {
+                            let body = req.json();
+                            seen.lock().await.push(body.clone());
+                            let status = status.load(Ordering::Relaxed) as u16;
+                            if status == 200 {
+                                Self::take(&phone, &prefix, &body);
+                            }
+                            Response::status(status, "")
+                        }
+                        "/files" => Response::json(&json!([])),
+                        _ => Response::status(404, ""),
+                    }
+                })
+            })).await.unwrap();
+            let device = serde_json::from_value::<PairedDevice>(json!({ "id": id, "name": "Phone", "key": "secret",
+                "kind": "phone", "pairedAt": 0, "lastSeenAt": 0, "port": server.port })).unwrap();
+            hub.store.write().await.devices.push(device);
+            hub.mark_live(id, "127.0.0.1", server.port, Some(&json!({ "rev": 1, "mirror": true }))).await;
+            Self { hub, id, db, answer, bodies, _server: server }
+        }
+
+        fn take(db: &PathBuf, prefix: &str, body: &Value) {
+            let db = rusqlite::Connection::open(db).unwrap();
+            for song in body["rows"]["song"].as_array().unwrap() {
+                db.execute("INSERT OR IGNORE INTO song (id, title, liked, likedDate) VALUES (?1, ?1, ?2, ?3)", (song["id"].as_str(), song["liked"].as_i64(), song["likedDate"].as_i64())).unwrap();
+            }
+            for id in body["liked"].as_array().unwrap() {
+                db.execute("UPDATE song SET liked = 1, likedDate = ?2 WHERE id = ?1 AND liked = 0", (id.as_str(), now_ms())).unwrap();
+            }
+            for id in body["unliked"].as_array().unwrap() {
+                db.execute("UPDATE song SET liked = 0, likedDate = NULL WHERE id = ?1", [id.as_str()]).unwrap();
+            }
+            let Some(lists) = body["playlists"].as_array() else { return };
+            db.execute("DELETE FROM playlist_song_map WHERE playlistId LIKE ?1", [format!("{prefix}%")]).unwrap();
+            db.execute("DELETE FROM playlist WHERE id LIKE ?1", [format!("{prefix}%")]).unwrap();
+            for list in lists {
+                let id = format!("{prefix}{}", list["id"].as_str().unwrap());
+                db.execute("INSERT INTO playlist VALUES (?1, ?2)", (&id, list["name"].as_str())).unwrap();
+                for (at, song) in list["songIds"].as_array().unwrap().iter().enumerate() {
+                    db.execute("INSERT INTO playlist_song_map (playlistId, songId, position) SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM song WHERE id = ?2)", (&id, song.as_str(), at as i64)).unwrap();
+                }
+            }
+        }
+
+        fn copy_of(&self, list: &str) -> String {
+            format!("pc:{}:{list}", self.hub.id())
+        }
+
+        // the listener adds songs to a playlist on the phone
+        fn add(&self, list: &str, songs: std::ops::Range<usize>) {
+            let db = rusqlite::Connection::open(&self.db).unwrap();
+            for n in songs {
+                db.execute("INSERT OR IGNORE INTO song (id, title) VALUES (?1, ?1)", [format!("s{n}")]).unwrap();
+                db.execute("INSERT INTO playlist_song_map (playlistId, songId, position) VALUES (?1, ?2, ?3)", (list, format!("s{n}"), n as i64)).unwrap();
+            }
+        }
+
+        fn songs_in(&self, list: &str) -> Vec<String> {
+            let db = rusqlite::Connection::open(&self.db).unwrap();
+            let mut stmt = db.prepare("SELECT songId FROM playlist_song_map WHERE playlistId = ?1 ORDER BY position").unwrap();
+            let rows = stmt.query_map([list], |r| r.get(0)).unwrap();
+            rows.flatten().collect()
+        }
+
+        async fn make_list(&self, id: &str, songs: std::ops::Range<usize>) {
+            self.hub.library.create_playlist(id.into(), id.into(), None, None).await.unwrap();
+            self.hub.library.add_all_to_playlist(songs.map(|n| plain_song(&format!("s{n}"))).collect(), id).await.unwrap();
+        }
+
+        async fn here(&self, id: &str) -> Vec<String> {
+            self.hub.library.own_playlists().await.into_iter().find(|(p, _)| p.id == id).map(|(p, _)| p.song_ids).unwrap_or_default()
+        }
+
+        fn sql(&self, sql: &str) {
+            rusqlite::Connection::open(&self.db).unwrap().execute_batch(sql).unwrap();
+        }
+
+        fn take_out(&self, list: &str, song: &str) {
+            self.sql(&format!("DELETE FROM playlist_song_map WHERE playlistId = '{list}' AND songId = '{song}'"));
+        }
+
+        fn name_of(&self, list: &str) -> Option<String> {
+            rusqlite::Connection::open(&self.db).unwrap().query_row("SELECT name FROM playlist WHERE id = ?1", [list], |r| r.get(0)).ok()
+        }
+
+        async fn sync(&self) {
+            self.hub.sync(self.id).await.unwrap();
+        }
+
+        async fn device(&self) -> PairedDevice {
+            self.hub.store.read().await.devices[0].clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn songs_added_on_the_phone_to_this_computers_playlist_survive_a_sync() {
+        let phone = FakePhone::new().await;
+        phone.make_list("trip", 0..28).await;
+        phone.hub.sync("android").await.unwrap();
+        let copy = phone.copy_of("trip");
+        assert_eq!(phone.songs_in(&copy).len(), 28);
+
+        phone.add(&copy, 28..113);
+        phone.hub.sync("android").await.unwrap();
+        assert_eq!(phone.songs_in(&copy).len(), 113, "the phone keeps them");
+        assert_eq!(phone.here("trip").await, (0..113).map(|n| format!("s{n}")).collect::<Vec<_>>(), "and they're here too, in order");
+        assert!(phone.hub.library.snapshot().await.device_playlists.is_empty(), "its copy isn't shown as a second playlist");
+
+        // pairing again starts from nothing and still takes nothing away
+        let again = PairedDevice { key: "secret".into(), ..phone.device().await };
+        phone.hub.save_paired(again).await;
+        phone.hub.sync("android").await.unwrap();
+        assert_eq!((phone.songs_in(&copy).len(), phone.here("trip").await.len()), (113, 113));
+    }
+
+    #[tokio::test]
+    async fn playlists_are_only_sent_when_they_differ_and_a_song_taken_out_here_stays_out() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mix", 0..4).await;
+        phone.make_list("empty", 0..0).await;
+        phone.hub.sync("android").await.unwrap();
+        assert_eq!(phone.bodies.lock().await.len(), 1);
+
+        // nothing new, so nothing goes out that could replace the phone's copies
+        phone.hub.sync("android").await.unwrap();
+        assert_eq!(phone.bodies.lock().await.len(), 1);
+        phone.hub.library.toggle_like(plain_song("s0")).await.unwrap();
+        phone.hub.sync("android").await.unwrap();
+        assert!(phone.bodies.lock().await.last().unwrap()["playlists"].is_null(), "a like alone leaves the copies be");
+        assert_eq!(phone.songs_in(&phone.copy_of("mix")).len(), 4);
+
+        // one taken out here and another added there at the same time both hold, after a push that failed too
+        phone.hub.library.remove_from_playlist("s1", "mix").await.unwrap();
+        phone.add(&phone.copy_of("mix"), 9..10);
+        phone.answer.store(500, Ordering::Relaxed);
+        assert!(phone.hub.sync("android").await.is_err());
+        phone.answer.store(200, Ordering::Relaxed);
+        phone.hub.sync("android").await.unwrap();
+        assert_eq!(phone.here("mix").await, ["s0", "s2", "s3", "s9"]);
+        assert_eq!(phone.songs_in(&phone.copy_of("mix")), ["s0", "s2", "s3", "s9"]);
+    }
+
+    #[tokio::test]
+    async fn what_is_done_to_a_playlist_on_one_phone_reaches_the_computer_and_the_other_phone() {
+        let one = FakePhone::new().await;
+        let two = FakePhone::paired_with(one.hub.clone(), "tablet").await;
+        one.make_list("mix", 0..5).await;
+        one.make_list("old", 0..2).await;
+        let (mix, old) = (one.copy_of("mix"), one.copy_of("old"));
+        for phone in [&one, &two, &one, &two] {
+            phone.sync().await;
+        }
+
+        // taken out, added, moved to the top, renamed, and another playlist deleted
+        one.take_out(&mix, "s1");
+        one.add(&mix, 7..8);
+        one.sql(&format!("UPDATE playlist_song_map SET position = -1 WHERE playlistId = '{mix}' AND songId = 's4'; UPDATE playlist SET name = 'Summer' WHERE id = '{mix}';
+            DELETE FROM playlist_song_map WHERE playlistId = '{old}'; DELETE FROM playlist WHERE id = '{old}'"));
+        one.sync().await;
+        two.sync().await;
+        let now = ["s4", "s0", "s2", "s3", "s7"];
+        assert_eq!(one.here("mix").await, now);
+        assert_eq!((one.songs_in(&mix), two.songs_in(&mix)), (now.map(String::from).to_vec(), now.map(String::from).to_vec()));
+        let lists = one.hub.library.own_playlists().await;
+        assert_eq!(lists.iter().map(|(p, _)| p.name.as_str()).collect::<Vec<_>>(), ["Summer"], "the deleted one is gone here");
+        assert_eq!((two.name_of(&mix).as_deref(), two.name_of(&old)), (Some("Summer"), None), "and on the other phone");
+
+        // emptied there is emptied everywhere, and the playlist itself stays
+        one.sync().await;
+        two.sync().await;
+        two.sql(&format!("DELETE FROM playlist_song_map WHERE playlistId = '{mix}'"));
+        two.sync().await;
+        one.sync().await;
+        assert!(one.here("mix").await.is_empty() && one.songs_in(&mix).is_empty());
+        assert_eq!(one.name_of(&mix).as_deref(), Some("Summer"));
+
+        // and the last playlist deleted here goes from both
+        one.hub.library.toggle_like(plain_song("s0")).await.unwrap();
+        one.sync().await;
+        two.sync().await;
+        one.hub.library.delete_playlist("mix").await.unwrap();
+        one.sync().await;
+        two.sync().await;
+        assert_eq!((one.name_of(&mix), two.name_of(&mix)), (None, None));
+    }
+
+    #[tokio::test]
+    async fn changes_made_on_both_sides_at_once_are_all_kept() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mix", 0..6).await;
+        phone.make_list("other", 0..2).await;
+        let (mix, other) = (phone.copy_of("mix"), phone.copy_of("other"));
+        phone.sync().await;
+        phone.sync().await;
+
+        phone.take_out(&mix, "s1");
+        phone.add(&mix, 10..11);
+        phone.sql(&format!("UPDATE playlist SET name = 'There' WHERE id = '{mix}'; DELETE FROM playlist_song_map WHERE playlistId = '{other}'; DELETE FROM playlist WHERE id = '{other}'"));
+        let library = &phone.hub.library;
+        library.remove_from_playlist("s2", "mix").await.unwrap();
+        library.move_in_playlist("mix", "s5", "s0").await.unwrap();
+        library.edit_playlist("mix", "Here".into(), None).await.unwrap();
+        library.add_all_to_playlist(vec![plain_song("s11")], "mix").await.unwrap();
+        library.add_all_to_playlist(vec![plain_song("s12")], "other").await.unwrap();
+        phone.sync().await;
+
+        let now = ["s5", "s0", "s3", "s4", "s11", "s10"];
+        assert_eq!(phone.here("mix").await, now);
+        assert_eq!(phone.songs_in(&mix), now);
+        assert_eq!(phone.name_of(&mix).as_deref(), Some("Here"), "renamed on both, this computer's name stays");
+        assert_eq!(phone.songs_in(&other), ["s0", "s1", "s12"], "deleted there but changed here, so it stays");
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_went_back_in_time_or_cant_be_read_takes_nothing_out() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mix", 0..3).await;
+        phone.sync().await;
+        let (copy, backup) = (phone.copy_of("mix"), phone.db.with_extension("backup"));
+        std::fs::copy(&phone.db, &backup).unwrap();
+        phone.add(&copy, 3..90);
+        phone.hub.library.create_playlist("new".into(), "new".into(), None, None).await.unwrap();
+        phone.hub.library.add_all_to_playlist(vec![plain_song("s1")], "new").await.unwrap();
+        phone.sync().await;
+        phone.sync().await;
+        assert_eq!(phone.here("mix").await.len(), 90);
+
+        // its library is put back from a backup from before both
+        std::fs::copy(&backup, &phone.db).unwrap();
+        phone.sync().await;
+        assert_eq!((phone.here("mix").await.len(), phone.here("new").await.len()), (90, 1));
+        assert_eq!((phone.songs_in(&copy).len(), phone.songs_in(&phone.copy_of("new")).len()), (90, 1), "the phone gets them back");
+
+        // started over with nothing in it
+        phone.sync().await;
+        phone.sql("DELETE FROM playlist_song_map; DELETE FROM playlist; DELETE FROM sqlite_sequence");
+        phone.sync().await;
+        assert_eq!((phone.here("mix").await.len(), phone.songs_in(&copy).len()), (90, 90));
+
+        // the songs of its playlists can't be read
+        phone.sync().await;
+        phone.sql("ALTER TABLE playlist_song_map RENAME TO elsewhere");
+        let _ = phone.hub.sync("android").await;
+        assert_eq!((phone.here("mix").await.len(), phone.here("new").await.len()), (90, 1));
+    }
+
+    #[tokio::test]
+    async fn this_computers_library_put_back_from_a_backup_gets_its_songs_back_from_the_phone() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mix", 0..3).await;
+        phone.sync().await;
+        phone.hub.library.add_all_to_playlist((3..40).map(|n| plain_song(&format!("s{n}"))).collect(), "mix").await.unwrap();
+        phone.hub.library.toggle_like(plain_song("s0")).await.unwrap();
+        phone.sync().await;
+        phone.sync().await;
+
+        // a library from before the like, which is what tells it's an older one, and with the playlist as it was then
+        let dir = std::env::temp_dir().join(format!("mochy-link-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = LinkHub::new(Library::open(dir.join("Library.json")), LocalMusic::new(&dir));
+        older.library.create_playlist("mix".into(), "mix".into(), None, None).await.unwrap();
+        older.library.add_all_to_playlist((0..3).map(|n| plain_song(&format!("s{n}"))).collect(), "mix").await.unwrap();
+        let device = phone.device().await;
+        older.store.write().await.devices.push(device.clone());
+        let remote = snapshot::read(&phone.db, "android", 0).unwrap();
+        let copies: Vec<RemotePlaylist> = remote.playlists.iter().map(|p| RemotePlaylist { id: copy_id(older.id(), "mix"), ..p.clone() }).collect();
+        older.take_copies(&device, &remote, &copies).await.unwrap();
+        assert_eq!(older.library.own_playlists().await[0].1.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn an_older_upload_landing_late_on_the_phone_takes_nothing_out() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mix", 0..3).await;
+        phone.sync().await;
+        let old = phone.bodies.lock().await.last().unwrap().clone();
+        {
+            let mut cloud = phone.hub.cloud.lock().await;
+            cloud.account = Some(serde_json::from_value(json!({ "kind": "WebDav", "auto": true, "from": "android" })).unwrap());
+            cloud.lists = "uploaded".into();
+        }
+        phone.make_list("new", 0..2).await;
+        phone.hub.library.add_all_to_playlist((3..40).map(|n| plain_song(&format!("s{n}"))).collect(), "mix").await.unwrap();
+        phone.hub.library.remove_from_playlist("s0", "mix").await.unwrap();
+        phone.sync().await;
+        phone.sync().await;
+        FakePhone::take(&phone.db, &phone.copy_of(""), &old);
+        phone.sync().await;
+        // the one taken out here comes back with the older copy, which is better than losing the others
+        assert_eq!((phone.here("mix").await.len(), phone.here("new").await.len()), (40, 2));
+        assert_eq!((phone.songs_in(&phone.copy_of("mix")).len(), phone.songs_in(&phone.copy_of("new")).len()), (40, 2));
+    }
+
+    // any run of edits on the computer and two phones, each synced before the next, ends the same everywhere and as the listener left it
+    #[tokio::test]
+    async fn edits_anywhere_end_up_the_same_everywhere() {
+        let one = FakePhone::new().await;
+        let two = FakePhone::paired_with(one.hub.clone(), "tablet").await;
+        one.make_list("mix", 0..8).await;
+        let mix = one.copy_of("mix");
+        let mut want = one.here("mix").await;
+        let mut dice = 7u64;
+        let mut roll = |n: usize| {
+            dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (dice >> 33) as usize % n
+        };
+        for turn in 0..60 {
+            // what a phone is sent counts once it's read there, a sync later
+            for phone in [&one, &two, &one, &two, &one, &two] {
+                phone.sync().await;
+            }
+            assert_eq!((&one.here("mix").await, &one.songs_in(&mix), &two.songs_in(&mix)), (&want, &want, &want), "after {turn} edits");
+            let place = [None, Some(&one), Some(&two)][roll(3)];
+            let add = want.len() < 3 || roll(2) == 0;
+            let song = if add { format!("s{}", 100 + turn) } else { want[roll(want.len())].clone() };
+            match (place, add) {
+                (None, true) => one.hub.library.add_all_to_playlist(vec![plain_song(&song)], "mix").await.unwrap(),
+                (None, false) => one.hub.library.remove_from_playlist(&song, "mix").await.unwrap(),
+                (Some(phone), true) => phone.add(&mix, 100 + turn..101 + turn),
+                (Some(phone), false) => phone.take_out(&mix, &song),
+            }
+            if add { want.push(song) } else { want.retain(|s| *s != song) }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_song_taken_out_here_doesnt_come_back_from_an_old_backup() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mix", 0..4).await;
+        phone.hub.sync("android").await.unwrap();
+
+        // the phone's cloud backup was made before the song was taken out here, and is only read once the phone is away
+        let old = snapshot::read(&phone.db, "android", 0).unwrap();
+        phone.hub.library.remove_from_playlist("s1", "mix").await.unwrap();
+        phone.hub.sync("android").await.unwrap();
+        phone.hub.take_library(&phone.device().await, old).await.unwrap();
+        assert_eq!(phone.here("mix").await, ["s0", "s2", "s3"]);
+    }
+
+    #[tokio::test]
+    async fn a_song_file_only_one_phone_has_stays_in_the_playlist_there() {
+        let one = FakePhone::new().await;
+        let two = FakePhone::paired_with(one.hub.clone(), "tablet").await;
+        one.make_list("mix", 0..2).await;
+        let mix = one.copy_of("mix");
+        one.sync().await;
+        one.sql(&format!("INSERT INTO song (id, title, isLocal) VALUES ('LOCAL_1', 'Mine', 1); INSERT INTO playlist_song_map (playlistId, songId, position) VALUES ('{mix}', 'LOCAL_1', 9)"));
+        for phone in [&one, &two, &one, &two, &one] {
+            phone.sync().await;
+        }
+        let all = ["s0", "s1", "LOCAL_1"];
+        assert_eq!((one.here("mix").await, one.songs_in(&mix)), (all.map(String::from).to_vec(), all.map(String::from).to_vec()));
+        assert_eq!(two.songs_in(&mix), ["s0", "s1"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_still_brings_the_phones_playlists_and_keeps_what_waits() {
+        let phone = FakePhone::new().await;
+        phone.make_list("mine", 0..3).await;
+        phone.hub.library.toggle_like(plain_song("s0")).await.unwrap();
+        phone.hub.sync("android").await.unwrap();
+        let before = phone.device().await;
+
+        // unliked and liked here while the phone can't take changes, and a playlist made there meanwhile
+        phone.hub.library.toggle_like(plain_song("s0")).await.unwrap();
+        phone.hub.library.toggle_like(plain_song("s1")).await.unwrap();
+        rusqlite::Connection::open(&phone.db).unwrap().execute("INSERT INTO playlist VALUES ('theirs', 'Theirs')", ()).unwrap();
+        phone.add("theirs", 50..55);
+        for status in [500, 403, 401] {
+            phone.answer.store(status, Ordering::Relaxed);
+            assert!(phone.hub.sync("android").await.is_err());
+            let lists = phone.hub.library.snapshot().await.device_playlists;
+            assert_eq!(lists.len(), 1, "brought over once, however often it's tried");
+            assert!(!phone.hub.library.is_liked("s0").await && phone.hub.library.is_liked("s1").await, "what was done here stands");
+            let now = phone.device().await;
+            assert_eq!((now.pushed_seq, now.last_sync_at), (before.pushed_seq, before.last_sync_at));
+            assert_eq!(phone.hub.library.journal_since(now.pushed_seq).await.0.len(), 2);
+        }
+
+        phone.answer.store(200, Ordering::Relaxed);
+        phone.hub.sync("android").await.unwrap();
+        assert!(phone.device().await.pushed_seq > before.pushed_seq);
+        let liked: Vec<String> = {
+            let db = rusqlite::Connection::open(&phone.db).unwrap();
+            let mut stmt = db.prepare("SELECT id FROM song WHERE liked = 1").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.flatten().collect()
+        };
+        assert_eq!(liked, vec!["s1".to_string()]);
+        assert_eq!((phone.songs_in("theirs").len(), phone.here("mine").await.len()), (5, 3));
     }
 
     #[test]
