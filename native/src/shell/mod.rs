@@ -821,6 +821,11 @@ impl Shell {
             Reply::Modules(list) => {
                 self.modules.adding = false;
                 self.modules.list = list;
+                self.song_about.clear();
+                if let Some(song) = self.sheet.about_song() {
+                    let generation = self.song_about.prepare(&song, &self.modules.list);
+                    self.backend.song_about(song, generation);
+                }
             }
             Reply::ModuleCatalog(result) => self.modules.accept_catalog(result),
             Reply::ModuleChecked { id, result } => self.modules.accept_check(id, result),
@@ -865,7 +870,7 @@ impl Shell {
                     }
                 }
             }
-            Reply::SongAbout { song_id, about } => self.song_about.accept(&song_id, about),
+            Reply::SongAbout { song_id, generation, about } => self.song_about.accept(&song_id, generation, about),
             gpu @ (Reply::Canvas { .. } | Reply::CollectionCanvas { .. } | Reply::ArtistClip { .. } | Reply::VideoStream { .. }) => {
                 // keep only the newest pending gpu reply of each kind while hidden
                 self.deferred.retain(|prev| std::mem::discriminant(prev) != std::mem::discriminant(&gpu));

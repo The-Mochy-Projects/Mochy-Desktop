@@ -137,6 +137,16 @@ impl SheetState {
         self.open = false;
     }
 
+    pub(super) fn about_song(&self) -> Option<SongItem> {
+        if !self.open || !matches!(self.page, Page::SongDetails | Page::AboutSong | Page::AboutSource | Page::StreamInfo) {
+            return None;
+        }
+        match &self.target {
+            Some(Target::Song { song, .. }) => Some(song.clone()),
+            _ => None,
+        }
+    }
+
     pub(super) fn shows_pages(&self) -> bool {
         self.open && self.page == Page::Pages
     }
@@ -192,8 +202,8 @@ pub(super) fn open_pages(shell: &mut Shell, anchor: Id) {
 // opens song details right over the title and artist text in the same menu panel style
 pub(super) fn open_song_details(shell: &mut Shell, song: SongItem, anchor: Id) {
     shell.lyrics_menu = None;
-    shell.song_about.prepare(&song);
-    shell.backend.song_about(song.clone());
+    let generation = shell.song_about.prepare(&song, &shell.modules.list);
+    shell.backend.song_about(song.clone(), generation);
     let s = &mut shell.sheet;
     s.open = true;
     s.target = Some(Target::Song { song, playlist: None, queued: None });
@@ -444,8 +454,8 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
     if let Some(page) = next_page {
         if page == Page::SongDetails {
             if let Target::Song { song, .. } = &target {
-                shell.song_about.prepare(song);
-                shell.backend.song_about(song.clone());
+                let generation = shell.song_about.prepare(song, &shell.modules.list);
+                shell.backend.song_about(song.clone(), generation);
             }
         }
         shell.sheet.return_to_actions = true;
@@ -795,7 +805,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         if ui.dragging(handle) { rect.y += delta.min(h * 0.6); }
         if ui.released_from(handle) && delta >= 44.0 { shell.sheet.close(); }
     }
-    let scrollable = ph + handle_height > clamped || matches!(page, Page::AboutSong | Page::StreamInfo | Page::SongDetails | Page::SleepTimer | Page::PlayFrom);
+    let scrollable = ph + handle_height > clamped || matches!(page, Page::AboutSong | Page::AboutSource | Page::StreamInfo | Page::SongDetails | Page::SleepTimer | Page::PlayFrom);
     let inner = if scrollable {
         col().scroll_y(id("sheet-scroll")).w_full().grow(1.0).min_h(0.0).gap(GAP).children(body)
     } else {

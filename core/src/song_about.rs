@@ -1,7 +1,9 @@
 // song facts, about notes, artist portraits and store links ported from the phone loaders
 
+use crate::modules::{self, Module, Track};
 use crate::youtube::innertube::InnerTube;
 use crate::youtube::models::SongItem;
+use futures_util::future::join_all;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,7 +19,7 @@ const REQ_TIMEOUT: Duration = Duration::from_secs(10);
 // wikidata item kinds for songs, singles and musical compositions
 const SONG_KINDS: &[&str] = &["Q7366", "Q134556", "Q2188189", "Q105543609", "Q55850593"];
 
-static ABOUT_CACHE: OnceLock<Mutex<HashMap<String, SongAbout>>> = OnceLock::new();
+static ABOUT_CACHE: OnceLock<Mutex<HashMap<(String, String), SongAbout>>> = OnceLock::new();
 static AVATAR_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static MXM_TOKEN: OnceLock<tokio::sync::Mutex<Option<String>>> = OnceLock::new();
 
@@ -56,11 +58,16 @@ impl AboutSource {
     }
 
     pub fn from_id(s: &str) -> Self {
+        Self::from_id_exact(s).unwrap_or(Self::Genius)
+    }
+
+    pub fn from_id_exact(s: &str) -> Option<Self> {
         match s {
-            "wikipedia" => Self::Wikipedia,
-            "musixmatch" => Self::Musixmatch,
-            "youtube" => Self::YouTube,
-            _ => Self::Genius,
+            "genius" => Some(Self::Genius),
+            "wikipedia" => Some(Self::Wikipedia),
+            "musixmatch" => Some(Self::Musixmatch),
+            "youtube" => Some(Self::YouTube),
+            _ => None,
         }
     }
 }
@@ -97,6 +104,15 @@ pub struct StoreLink {
     pub url: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleAbout {
+    pub id: String,
+    pub name: String,
+    pub done: bool,
+    pub about: Option<String>,
+    pub url: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SongAbout {
     pub song_id: String,
@@ -119,6 +135,7 @@ pub struct SongAbout {
     pub musixmatch_url: Option<String>,
     pub youtube_done: bool,
     pub youtube_about: Option<String>,
+    pub modules: Vec<ModuleAbout>,
     pub artists: Vec<AboutArtist>,
     pub links: Vec<StoreLink>,
 }
@@ -126,6 +143,10 @@ pub struct SongAbout {
 impl SongAbout {
     // instant baseline before any network lookup answers, using what the song item already knows
     pub fn initial(song: &SongItem) -> Self {
+        Self::initial_with_modules(song, &[])
+    }
+
+    pub fn initial_with_modules(song: &SongItem, metadata_modules: &[Module]) -> Self {
         let avatars = AVATAR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let guard = avatars.lock().ok();
         let artists: Vec<AboutArtist> = song
@@ -138,11 +159,17 @@ impl SongAbout {
             .collect();
         drop(guard);
         let artist_str = song.artist_names();
+        let modules = metadata_modules
+            .iter()
+            .filter(|m| m.enabled && m.has_metadata())
+            .map(|m| ModuleAbout { id: m.id.clone(), name: m.name.clone(), done: false, about: None, url: None })
+            .collect();
         Self {
             song_id: song.id.clone(),
             artist: (!artist_str.is_empty()).then_some(artist_str),
             album: song.album.as_ref().map(|a| a.name.clone()),
             length_secs: song.duration.filter(|&d| d > 0),
+            modules,
             artists,
             links: build_links(song, None, None),
             ..Self::default()
@@ -150,7 +177,7 @@ impl SongAbout {
     }
 
     pub fn facts_done(&self) -> bool {
-        self.genius_done && self.wiki_done && self.musixmatch_done
+        self.genius_done && self.wiki_done && self.musixmatch_done && self.modules.iter().all(|m| m.done)
     }
 
     pub fn all_done(&self) -> bool {
@@ -184,6 +211,38 @@ impl SongAbout {
         }
     }
 
+    pub fn has_source(&self, id: &str) -> bool {
+        AboutSource::from_id_exact(id).is_some() || self.modules.iter().any(|m| m.id == id)
+    }
+
+    pub fn source_label<'a>(&'a self, id: &'a str) -> &'a str {
+        if let Some(built_in) = AboutSource::from_id_exact(id) {
+            return built_in.label();
+        }
+        self.modules.iter().find(|m| m.id == id).map(|m| m.name.as_str()).unwrap_or(AboutSource::Genius.label())
+    }
+
+    pub fn text_for_id(&self, id: &str) -> Option<&str> {
+        if let Some(built_in) = AboutSource::from_id_exact(id) {
+            return self.text_for(built_in);
+        }
+        self.modules.iter().find(|m| m.id == id).and_then(|m| m.about.as_deref())
+    }
+
+    pub fn done_for_id(&self, id: &str) -> bool {
+        if let Some(built_in) = AboutSource::from_id_exact(id) {
+            return self.done_for(built_in);
+        }
+        self.modules.iter().find(|m| m.id == id).is_none_or(|m| m.done)
+    }
+
+    pub fn url_for_id(&self, id: &str) -> Option<&str> {
+        if let Some(built_in) = AboutSource::from_id_exact(id) {
+            return self.url_for(built_in);
+        }
+        self.modules.iter().find(|m| m.id == id).and_then(|m| m.url.as_deref())
+    }
+
     // keeps the chosen source while loading or when it has text, else falls back to the first one that does
     pub fn preview_source(&self, picked: AboutSource) -> AboutSource {
         if !self.done_for(picked) || self.text_for(picked).is_some() {
@@ -195,31 +254,73 @@ impl SongAbout {
             .unwrap_or(picked)
     }
 
+    pub fn preview_source_id(&self, picked: &str) -> String {
+        let picked = if self.has_source(picked) { picked } else { AboutSource::Genius.id() };
+        if !self.done_for_id(picked) || self.text_for_id(picked).is_some() {
+            return picked.to_string();
+        }
+        if let Some(src) = AboutSource::ALL.into_iter().find(|&s| self.text_for(s).is_some()) {
+            return src.id().to_string();
+        }
+        if let Some(module) = self.modules.iter().find(|m| m.about.is_some()) {
+            return module.id.clone();
+        }
+        picked.to_string()
+    }
+
     pub fn first_other_with_text(&self, current: AboutSource) -> Option<AboutSource> {
         AboutSource::ALL
             .into_iter()
             .find(|&s| s != current && self.text_for(s).is_some())
     }
+
+    pub fn first_other_with_text_id(&self, current: &str) -> Option<String> {
+        if let Some(src) = AboutSource::ALL.into_iter().find(|&s| s.id() != current && self.text_for(s).is_some()) {
+            return Some(src.id().to_string());
+        }
+        self.modules.iter().find(|m| m.id != current && m.about.is_some()).map(|m| m.id.clone())
+    }
+}
+
+fn module_cache_key(metadata_modules: &[Module]) -> String {
+    let entries: Vec<_> = metadata_modules
+        .iter()
+        .map(|m| (&m.id, &m.name, &m.base, m.endpoints.get("metadata"), m.params()))
+        .collect();
+    serde_json::to_string(&entries).unwrap_or_default()
 }
 
 // returns cached song info immediately when complete, else runs every source in parallel and reports each update
-pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(SongAbout) + Send + Sync) {
+pub async fn load(innertube: &InnerTube, song: &SongItem, metadata_modules: &[Module], on_update: impl Fn(SongAbout) + Send + Sync) {
+    let active_modules: Vec<Module> = metadata_modules.iter().filter(|m| m.enabled && m.has_metadata()).cloned().collect();
+    let cache_key = (song.id.clone(), module_cache_key(&active_modules));
     let cache = ABOUT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(cached) = cache.lock().ok().and_then(|m| m.get(&song.id).cloned()) {
+    if let Some(cached) = cache.lock().ok().and_then(|m| m.get(&cache_key).cloned()) {
         if cached.all_done() {
             on_update(cached);
             return;
         }
     }
 
-    let state = Arc::new(Mutex::new(SongAbout::initial(song)));
+    let state = Arc::new(Mutex::new(SongAbout::initial_with_modules(song, &active_modules)));
+    let facts = Arc::new(Mutex::new(FactSources {
+        song_album: song.album.as_ref().map(|a| a.name.clone()).filter(|s| !s.is_empty()),
+        modules: vec![None; active_modules.len()],
+        ..FactSources::default()
+    }));
     let spotify_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let apple_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let lead_artist = song.artists.first().map(|a| a.name.clone()).unwrap_or_default();
     let title = song.title.clone();
     let duration = song.duration.filter(|&d| d > 0);
+    let track = Track {
+        title: title.clone(),
+        artist: song.artist_names(),
+        album: song.album.as_ref().map(|a| a.name.clone()),
+        duration_secs: duration,
+    };
 
-    // send the instant baseline first so cached artist avatars and links appear immediately
+    // send the instant baseline first so cached artist avatars, links and metadata modules appear immediately
     if let Ok(cur) = state.lock() {
         on_update(cur.clone());
     }
@@ -227,6 +328,9 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
     let publish = |mutate: &dyn Fn(&mut SongAbout)| {
         if let Ok(mut guard) = state.lock() {
             mutate(&mut guard);
+            if let Ok(src) = facts.lock() {
+                src.apply(&mut guard);
+            }
             let sp = spotify_id.lock().ok().and_then(|s| s.clone());
             let ap = apple_id.lock().ok().and_then(|a| a.clone());
             guard.links = build_links(song, sp.as_deref(), ap.as_deref());
@@ -237,7 +341,7 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
                     if c.len() > 64 {
                         c.clear();
                     }
-                    c.insert(song.id.clone(), snap.clone());
+                    c.insert(cache_key.clone(), snap.clone());
                 }
             }
             on_update(snap);
@@ -277,27 +381,22 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
                     }
                 }
             }
+            if let Ok(mut f) = facts.lock() {
+                f.genius = Some(FactPatch {
+                    album: g.album.clone(),
+                    genre: (!g.genres.is_empty()).then(|| join_genres(&g.genres)),
+                    released: g.release_date.as_deref().and_then(readable_date),
+                    written_by: (!g.writers.is_empty()).then(|| g.writers.join(", ")),
+                    produced_by: (!g.producers.is_empty()).then(|| g.producers.join(", ")),
+                    label: None,
+                });
+            }
         }
         publish(&|a| {
             a.genius_done = true;
             if let Some(ref g) = found {
                 a.genius_about = g.about.clone();
                 a.genius_url = (!g.page_url.is_empty()).then(|| g.page_url.clone());
-                if a.album.is_none() {
-                    a.album = g.album.clone();
-                }
-                if a.genre.is_none() && !g.genres.is_empty() {
-                    a.genre = Some(join_genres(&g.genres));
-                }
-                if a.released.is_none() {
-                    a.released = g.release_date.as_deref().and_then(readable_date);
-                }
-                if a.written_by.is_none() && !g.writers.is_empty() {
-                    a.written_by = Some(g.writers.join(", "));
-                }
-                if a.produced_by.is_none() && !g.producers.is_empty() {
-                    a.produced_by = Some(g.producers.join(", "));
-                }
                 if let (Some(lead), Some(img)) = (a.artists.first_mut(), g.artist_image_url.as_ref()) {
                     let g_lead = g.artist.split('(').next().unwrap_or("").trim();
                     if lead.image_url.is_none() && g_lead.eq_ignore_ascii_case(lead.name.trim()) {
@@ -314,26 +413,23 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
         } else {
             fetch_wikipedia(&innertube.http, &title, &lead_artist).await
         };
+        if let Some(ref w) = found {
+            if let Ok(mut f) = facts.lock() {
+                f.wiki = Some(FactPatch {
+                    album: None,
+                    genre: (!w.genres.is_empty()).then(|| join_genres(&w.genres)),
+                    released: w.release_date.as_deref().and_then(readable_date),
+                    written_by: (!w.writers.is_empty()).then(|| w.writers.join(", ")),
+                    produced_by: (!w.producers.is_empty()).then(|| w.producers.join(", ")),
+                    label: w.label.clone(),
+                });
+            }
+        }
         publish(&|a| {
             a.wiki_done = true;
             if let Some(ref w) = found {
                 a.wiki_about = w.about.clone();
                 a.wiki_url = w.article_url.clone();
-                if a.genre.is_none() && !w.genres.is_empty() {
-                    a.genre = Some(join_genres(&w.genres));
-                }
-                if a.released.is_none() {
-                    a.released = w.release_date.as_deref().and_then(readable_date);
-                }
-                if a.written_by.is_none() && !w.writers.is_empty() {
-                    a.written_by = Some(w.writers.join(", "));
-                }
-                if a.produced_by.is_none() && !w.producers.is_empty() {
-                    a.produced_by = Some(w.producers.join(", "));
-                }
-                if a.label.is_none() {
-                    a.label = w.label.clone();
-                }
             }
         });
     };
@@ -355,21 +451,22 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
                     *a = m.apple_music_id.clone();
                 }
             }
+            if let Ok(mut f) = facts.lock() {
+                f.musixmatch = Some(FactPatch {
+                    album: m.album.clone(),
+                    genre: (!m.genres.is_empty()).then(|| join_genres(&m.genres)),
+                    released: m.release_date.as_deref().and_then(readable_date),
+                    written_by: None,
+                    produced_by: None,
+                    label: None,
+                });
+            }
         }
         publish(&|a| {
             a.musixmatch_done = true;
             if let Some(ref m) = found {
                 a.musixmatch_about = m.meaning.clone();
                 a.musixmatch_url = m.page_url.clone();
-                if a.album.is_none() {
-                    a.album = m.album.clone();
-                }
-                if !m.genres.is_empty() {
-                    a.genre = Some(join_genres(&m.genres));
-                }
-                if let Some(date) = m.release_date.as_deref().and_then(readable_date) {
-                    a.released = Some(date);
-                }
             }
         });
     };
@@ -420,7 +517,89 @@ pub async fn load(innertube: &InnerTube, song: &SongItem, on_update: impl Fn(Son
         }
     };
 
-    tokio::join!(yt_fut, genius_fut, wiki_fut, mxm_fut, avatars_fut);
+    let modules_fut = join_all(active_modules.iter().enumerate().map(|(idx, module)| {
+        let http = &innertube.http;
+        let track = &track;
+        let publish = &publish;
+        let facts = &facts;
+        async move {
+            let found = modules::metadata(http, module, track).await;
+            if let Ok(mut f) = facts.lock() {
+                if let Some(slot) = f.modules.get_mut(idx) {
+                    *slot = found.clone();
+                }
+            }
+            publish(&|a| {
+                if let Some(slot) = a.modules.get_mut(idx) {
+                    slot.done = true;
+                    if let Some(ref meta) = found {
+                        slot.about = meta.about.clone();
+                        slot.url = meta.url.clone();
+                    }
+                }
+            });
+        }
+    }));
+
+    tokio::join!(yt_fut, genius_fut, wiki_fut, mxm_fut, avatars_fut, modules_fut);
+}
+
+// holds each source's facts so General Information resolves in the phone app's priority order regardless of arrival order
+#[derive(Default)]
+struct FactSources {
+    song_album: Option<String>,
+    modules: Vec<Option<modules::SongMetadata>>,
+    musixmatch: Option<FactPatch>,
+    wiki: Option<FactPatch>,
+    genius: Option<FactPatch>,
+}
+
+#[derive(Default)]
+struct FactPatch {
+    album: Option<String>,
+    genre: Option<String>,
+    released: Option<String>,
+    written_by: Option<String>,
+    produced_by: Option<String>,
+    label: Option<String>,
+}
+
+impl FactSources {
+    fn apply(&self, about: &mut SongAbout) {
+        let mod_genre = self.modules.iter().flatten().find(|m| !m.genres.is_empty()).map(|m| join_genres(&m.genres));
+        let mod_released = self
+            .modules
+            .iter()
+            .flatten()
+            .find_map(|m| m.release_date.as_deref())
+            .map(|raw| readable_date(raw).unwrap_or_else(|| raw.to_string()));
+        let mod_album = self.modules.iter().flatten().find_map(|m| m.album.clone());
+        let mod_writers = self.modules.iter().flatten().find(|m| !m.writers.is_empty()).map(|m| m.writers.join(", "));
+        let mod_producers = self.modules.iter().flatten().find(|m| !m.producers.is_empty()).map(|m| m.producers.join(", "));
+        let mod_label = self.modules.iter().flatten().find_map(|m| m.label.clone());
+
+        about.genre = mod_genre
+            .or_else(|| self.musixmatch.as_ref().and_then(|p| p.genre.clone()))
+            .or_else(|| self.wiki.as_ref().and_then(|p| p.genre.clone()))
+            .or_else(|| self.genius.as_ref().and_then(|p| p.genre.clone()));
+        about.released = mod_released
+            .or_else(|| self.musixmatch.as_ref().and_then(|p| p.released.clone()))
+            .or_else(|| self.wiki.as_ref().and_then(|p| p.released.clone()))
+            .or_else(|| self.genius.as_ref().and_then(|p| p.released.clone()));
+        about.album = self
+            .song_album
+            .clone()
+            .or(mod_album)
+            .or_else(|| self.musixmatch.as_ref().and_then(|p| p.album.clone()))
+            .or_else(|| self.genius.as_ref().and_then(|p| p.album.clone()));
+        about.written_by = mod_writers
+            .or_else(|| self.genius.as_ref().and_then(|p| p.written_by.clone()))
+            .or_else(|| self.wiki.as_ref().and_then(|p| p.written_by.clone()));
+        about.produced_by = mod_producers
+            .or_else(|| self.genius.as_ref().and_then(|p| p.produced_by.clone()))
+            .or_else(|| self.wiki.as_ref().and_then(|p| p.produced_by.clone()));
+        about.label = mod_label.or_else(|| self.wiki.as_ref().and_then(|p| p.label.clone()));
+    }
 }
 
 // store links to the song's exact page when known or that store's search otherwise
@@ -1085,5 +1264,109 @@ mod tests {
             ..SongAbout::default()
         };
         assert_eq!(about.preview_source(AboutSource::Genius), AboutSource::Wikipedia);
+    }
+
+    #[test]
+    fn custom_metadata_module_works_as_picked_and_fallback_source() {
+        let about = SongAbout {
+            genius_done: true,
+            wiki_done: true,
+            musixmatch_done: true,
+            youtube_done: true,
+            modules: vec![ModuleAbout {
+                id: "web.digimuziek-discogs-credits".into(),
+                name: "Digimuziek Credits".into(),
+                done: true,
+                about: Some("CREDITS\nWritten by: Freddie Mercury".into()),
+                url: Some("https://www.discogs.com/release/1".into()),
+            }],
+            ..SongAbout::default()
+        };
+        assert!(about.has_source("web.digimuziek-discogs-credits"));
+        assert_eq!(about.source_label("web.digimuziek-discogs-credits"), "Digimuziek Credits");
+        assert_eq!(about.text_for_id("web.digimuziek-discogs-credits"), Some("CREDITS\nWritten by: Freddie Mercury"));
+        assert_eq!(about.url_for_id("web.digimuziek-discogs-credits"), Some("https://www.discogs.com/release/1"));
+        assert_eq!(about.preview_source_id("web.digimuziek-discogs-credits"), "web.digimuziek-discogs-credits");
+        // when built-ins have nothing, preview and "Read it on ..." fall back to the module
+        assert_eq!(about.preview_source_id("genius"), "web.digimuziek-discogs-credits");
+        assert_eq!(about.first_other_with_text_id("genius").as_deref(), Some("web.digimuziek-discogs-credits"));
+        // a removed/disabled module id falls back cleanly to a real source
+        assert_eq!(about.preview_source_id("web.removed"), "web.digimuziek-discogs-credits");
+    }
+
+    #[test]
+    fn module_cache_key_changes_when_name_or_setting_defaults_change() {
+        let mut m = Module {
+            id: "web.credits".into(),
+            base: "https://example.com".into(),
+            name: "Credits".into(),
+            version: "1.0".into(),
+            description: String::new(),
+            author: None,
+            icon: None,
+            resources: vec!["metadata".into()],
+            settings: vec![modules::Setting { key: "lang".into(), label: "Lang".into(), kind: "text".into(), default: "en".into(), options: Vec::new() }],
+            values: Default::default(),
+            endpoints: Default::default(),
+            dir: None,
+            shader: None,
+            theme: None,
+            enabled: true,
+            added_at: 0,
+            source: None,
+        };
+        let k1 = module_cache_key(&[m.clone()]);
+        m.name = "Credits v2".into();
+        let k2 = module_cache_key(&[m.clone()]);
+        assert_ne!(k1, k2);
+        m.settings[0].default = "nl".into();
+        let k3 = module_cache_key(&[m]);
+        assert_ne!(k2, k3);
+    }
+
+    #[test]
+    fn metadata_modules_take_priority_over_built_in_facts_in_module_order() {
+        let facts = FactSources {
+            song_album: Some("Track Album".into()),
+            modules: vec![
+                Some(modules::SongMetadata {
+                    album: Some("Module 1 Album".into()),
+                    label: Some("Elektra".into()),
+                    release_date: Some("1975-12".into()),
+                    genres: vec!["Rock".into(), "Pop Rock".into()],
+                    writers: vec!["Freddie Mercury".into()],
+                    producers: Vec::new(),
+                    ..Default::default()
+                }),
+                Some(modules::SongMetadata {
+                    label: Some("Second Label".into()),
+                    producers: vec!["Roy Thomas Baker".into()],
+                    ..Default::default()
+                }),
+            ],
+            musixmatch: Some(FactPatch {
+                album: Some("Mxm Album".into()),
+                genre: Some("Pop".into()),
+                released: Some("Jan 1, 2008".into()),
+                ..Default::default()
+            }),
+            wiki: Some(FactPatch {
+                label: Some("Parlophone".into()),
+                produced_by: Some("Wiki Producer".into()),
+                ..Default::default()
+            }),
+            genius: Some(FactPatch {
+                written_by: Some("Genius Writer".into()),
+                ..Default::default()
+            }),
+        };
+        let mut about = SongAbout::default();
+        facts.apply(&mut about);
+        assert_eq!(about.album.as_deref(), Some("Track Album"));
+        assert_eq!(about.genre.as_deref(), Some("Rock, Pop Rock"));
+        assert_eq!(about.released.as_deref(), Some("Dec 1975"));
+        assert_eq!(about.label.as_deref(), Some("Elektra"));
+        assert_eq!(about.written_by.as_deref(), Some("Freddie Mercury"));
+        assert_eq!(about.produced_by.as_deref(), Some("Roy Thomas Baker"));
     }
 }

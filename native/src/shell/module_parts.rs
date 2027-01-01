@@ -69,7 +69,7 @@ pub(super) fn flairs<'a>(module: &Module) -> El<'a> {
         (module.plays_songs() || brings("stream"), "Songs"),
         (brings("search") || brings("catalog"), "Search"),
         (brings("lyrics"), "Lyrics"),
-        (brings("metadata"), "Song info"),
+        (module.has_metadata(), "Song info"),
         (module.has_shader(), "Shader"),
     ];
     row().gap(6.0).wrap().children(all.into_iter().filter(|(has, _)| *has).map(|(_, label)| pill(label)))

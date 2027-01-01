@@ -17,6 +17,8 @@ pub mod sources;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DOWNLOAD: usize = 130 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 512 * 1024;
+const MAX_ABOUT_BYTES: usize = 32 * 1024;
 const PUBLIC_CATALOG: &str = "https://raw.githubusercontent.com/realidkroo/Mochy-Music/main/modules/catalog.json";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -120,7 +122,7 @@ pub enum Shelf {
 
 impl Module {
     pub fn shelf(&self) -> Shelf {
-        if self.is_look() || (self.has_shader() && !self.plays_songs() && !self.has_lyrics()) { Shelf::Looks } else { Shelf::Sources }
+        if self.is_look() || (self.has_shader() && !self.plays_songs() && !self.has_lyrics() && !self.has_metadata()) { Shelf::Looks } else { Shelf::Sources }
     }
 
     pub fn is_look(&self) -> bool {
@@ -165,6 +167,10 @@ impl Module {
         self.has_http_endpoint("lyrics") && self.resources.iter().any(|r| r == "lyrics")
     }
 
+    pub fn has_metadata(&self) -> bool {
+        self.has_http_endpoint("metadata") && self.resources.iter().any(|r| r == "metadata")
+    }
+
     pub fn has_shader(&self) -> bool {
         self.shader.is_some()
     }
@@ -206,7 +212,7 @@ impl Module {
     }
 
     // every setting's value (or its default), sent with each call
-    fn params(&self) -> Vec<(String, String)> {
+    pub(crate) fn params(&self) -> Vec<(String, String)> {
         self.settings.iter().map(|s| (s.key.clone(), self.values.get(&s.key).cloned().unwrap_or_else(|| s.default.clone()))).collect()
     }
 
@@ -216,17 +222,73 @@ impl Module {
                 return Some(ep.trim_end_matches('/').to_string());
             }
             let suffix = path.strip_prefix(&format!("{resource}/")).unwrap_or(path).trim_start_matches('/');
-            return Some(format!("{}/{suffix}", ep.trim_end_matches('/')));
+            return Some(append_url_path(ep, suffix));
         }
         if is_http(&self.base) {
-            return Some(format!("{}/{}", self.base.trim_end_matches('/'), path.trim_start_matches('/')));
+            return Some(append_url_path(&self.base, path));
         }
         None
     }
 }
 
+// appends path segments onto an http(s) url without mangling any existing query string
+fn append_url_path(base: &str, extra: &str) -> String {
+    let extra = extra.trim_start_matches('/');
+    if extra.is_empty() {
+        return base.trim_end_matches('/').to_string();
+    }
+    if let Ok(mut parsed) = reqwest::Url::parse(base) {
+        let pushed = if let Ok(mut segs) = parsed.path_segments_mut() {
+            segs.pop_if_empty();
+            for part in extra.split('/').filter(|p| !p.is_empty()) {
+                segs.push(part);
+            }
+            true
+        } else {
+            false
+        };
+        if pushed {
+            return parsed.into();
+        }
+    }
+    format!("{}/{extra}", base.trim_end_matches('/'))
+}
+
+// resolves an endpoint entry from a manifest, keeping full http(s) urls and resolving root/relative paths against base
+fn resolve_endpoint(base: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_http(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if trimmed.is_empty() || !is_http(base) {
+        return None;
+    }
+    // reject any explicit scheme (malformed http(s)://, javascript:, file:, etc.) instead of treating it as a relative path
+    if trimmed.contains("://")
+        || trimmed
+            .split_once(':')
+            .is_some_and(|(scheme, _)| !scheme.is_empty() && !scheme.contains('/') && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+    {
+        return None;
+    }
+    if let Ok(mut base_url) = reqwest::Url::parse(base) {
+        if trimmed.starts_with('/') {
+            let joined = base_url.join(trimmed).ok()?;
+            return is_http(joined.as_str()).then(|| joined.into());
+        }
+        if let Some((path_part, query_part)) = trimmed.split_once('?') {
+            let mut next = reqwest::Url::parse(&append_url_path(base, path_part)).ok()?;
+            next.set_query(Some(query_part));
+            return Some(next.into());
+        }
+        base_url.set_query(None);
+        return Some(append_url_path(base_url.as_str(), trimmed));
+    }
+    None
+}
+
 fn is_http(s: &str) -> bool {
-    s.starts_with("https://") || s.starts_with("http://")
+    reqwest::Url::parse(s).ok().is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
 // the song mochy wants, as a module is asked about it
@@ -372,20 +434,86 @@ async fn fetch_from(http: &reqwest::Client, data_dir: &Path, link: &str) -> Resu
         let bytes = download(http, link).await?;
         return install_bytes(data_dir, &bytes, Some(link));
     }
-    let (manifest_url, base) = match link.strip_suffix("/manifest.json") {
-        Some(base) => (link.to_string(), base.to_string()),
-        None => (format!("{link}/manifest.json"), link.to_string()),
+    let (manifest_url, default_base, fallback_direct, allow_url_base) = match reqwest::Url::parse(link) {
+        Ok(mut parsed) => {
+            let lower_path = parsed.path().to_ascii_lowercase();
+            if lower_path.ends_with("/manifest.json") {
+                let stripped = parsed.path()[..parsed.path().len() - "/manifest.json".len()].to_string();
+                parsed.set_path(&stripped);
+                (link.to_string(), parsed.to_string().trim_end_matches('/').to_string(), false, false)
+            } else if lower_path.ends_with(".json") {
+                (link.to_string(), String::new(), false, true)
+            } else {
+                (append_url_path(link, "manifest.json"), link.to_string(), true, false)
+            }
+        }
+        Err(_) => (format!("{link}/manifest.json"), link.to_string(), true, false),
     };
-    let response = http.get(&manifest_url).timeout(ASK_TIMEOUT).send().await.map_err(|_| "Couldn't reach that module. Check the link and your connection.".to_string())?;
-    if !response.status().is_success() {
+    let read_manifest = |bytes: &[u8]| -> Option<Result<Vec<Module>, String>> {
+        if is_archive(bytes) {
+            return Some(install_bytes(data_dir, bytes, Some(link)));
+        }
+        serde_json::from_slice::<Value>(bytes).ok().map(|m| {
+            let explicit_base = if allow_url_base { manifest_base(&m) } else { manifest_api_base(&m) };
+            let resolved_base = explicit_base.as_deref().unwrap_or(&default_base);
+            parse_manifest(&m, resolved_base, None, None).map(|module| vec![module])
+        })
+    };
+    let mut first_err: Option<String> = None;
+    let mut first_status_ok = false;
+    match http.get(&manifest_url).timeout(ASK_TIMEOUT).send().await {
+        Ok(first) => {
+            if first.status().is_success() {
+                first_status_ok = true;
+                match read_limited(first, MAX_DOWNLOAD).await {
+                    Ok(bytes) => {
+                        if let Some(result) = read_manifest(&bytes) {
+                            match result {
+                                Ok(modules) => return Ok(modules),
+                                Err(err) if !fallback_direct => return Err(err),
+                                Err(err) => first_err = Some(err),
+                            }
+                        }
+                    }
+                    Err(()) if !fallback_direct => return Err("Couldn't read that module.".to_string()),
+                    Err(()) => {}
+                }
+            }
+        }
+        Err(_) if !fallback_direct => return Err("Couldn't reach that module. Check the link and your connection.".to_string()),
+        Err(_) => {}
+    }
+    if fallback_direct {
+        let response = http
+            .get(link)
+            .timeout(ASK_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| "Couldn't reach that module. Check the link and your connection.".to_string())?;
+        if response.status().is_success() {
+            let bytes = read_limited(response, MAX_DOWNLOAD).await.map_err(|_| "Couldn't read that module.".to_string())?;
+            if let Some(result) = read_manifest(&bytes) {
+                return result;
+            }
+            return Err(first_err.unwrap_or_else(|| "That link doesn't have a module manifest.".into()));
+        }
         return Err("That link doesn't have a module behind it.".into());
     }
-    let bytes = response.bytes().await.map_err(|_| "Couldn't read that module.".to_string())?;
-    if is_archive(&bytes) {
-        return install_bytes(data_dir, &bytes, Some(link));
+    if !first_status_ok {
+        return Err("That link doesn't have a module behind it.".into());
     }
-    let m: Value = serde_json::from_slice(&bytes).map_err(|_| "That link doesn't have a module manifest.".to_string())?;
-    parse_manifest(&m, &base, None, None).map(|module| vec![module])
+    Err(first_err.unwrap_or_else(|| "That link doesn't have a module manifest.".into()))
+}
+
+async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if bytes.len() + chunk.len() > limit {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 async fn download(http: &reqwest::Client, link: &str) -> Result<Vec<u8>, String> {
@@ -570,8 +698,8 @@ fn find_bundled_shader(m: &Value, dest: &Path, extracted: &[(String, PathBuf)]) 
         .map(|(_, path)| path.clone())
 }
 
-fn manifest_base(m: &Value) -> Option<String> {
-    for key in ["base", "baseUrl", "url", "api", "apiUrl", "endpoint", "server"] {
+fn manifest_api_base(m: &Value) -> Option<String> {
+    for key in ["base", "baseUrl", "api", "apiUrl", "endpoint", "server"] {
         if let Some(s) = m.get(key).and_then(Value::as_str).map(str::trim).filter(|s| is_http(s)) {
             return Some(s.trim_end_matches('/').to_string());
         }
@@ -579,13 +707,23 @@ fn manifest_base(m: &Value) -> Option<String> {
     None
 }
 
+fn manifest_base(m: &Value) -> Option<String> {
+    manifest_api_base(m).or_else(|| {
+        m.get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_http(s))
+            .map(|s| s.trim_end_matches('/').to_string())
+    })
+}
+
 fn parse_manifest(m: &Value, base: &str, extracted_dir: Option<&Path>, source_label: Option<&str>) -> Result<Module, String> {
     let text = |k: &str| m.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mut endpoints = BTreeMap::new();
     if let Some(obj) = m.get("endpoints").and_then(Value::as_object) {
         for (k, v) in obj {
-            if let Some(u) = v.as_str().map(str::trim).filter(|u| is_http(u)) {
-                endpoints.insert(k.to_lowercase(), u.to_string());
+            if let Some(u) = v.as_str().and_then(|raw| resolve_endpoint(base, raw)) {
+                endpoints.insert(k.to_lowercase(), u);
             }
         }
     }
@@ -595,8 +733,8 @@ fn parse_manifest(m: &Value, base: &str, extracted_dir: Option<&Path>, source_la
             resources.push(s.to_lowercase());
         } else if let Some(name) = r.get("name").and_then(Value::as_str) {
             let lower = name.to_lowercase();
-            if let Some(u) = r.get("url").or_else(|| r.get("endpoint")).and_then(Value::as_str).map(str::trim).filter(|u| is_http(u)) {
-                endpoints.insert(lower.clone(), u.to_string());
+            if let Some(u) = r.get("url").or_else(|| r.get("endpoint")).and_then(Value::as_str).and_then(|raw| resolve_endpoint(base, raw)) {
+                endpoints.insert(lower.clone(), u);
             }
             resources.push(lower);
         }
@@ -621,9 +759,13 @@ fn parse_manifest(m: &Value, base: &str, extracted_dir: Option<&Path>, source_la
     }
     let raw_id = text("id").ok_or("This module's manifest has no id.")?;
     let name = text("name").unwrap_or_else(|| raw_id.clone());
-    // a manifest that lists nothing is taken as a song source when it has an HTTP base, like the phone does
-    if resources.is_empty() && (is_http(base) || !endpoints.is_empty()) && theme.is_none() {
-        resources = vec!["search".into(), "stream".into()];
+    // derive resources from explicit endpoints when omitted, or default to search+stream for an HTTP base like the phone does
+    if resources.is_empty() && theme.is_none() {
+        if !endpoints.is_empty() {
+            resources = endpoints.keys().cloned().collect();
+        } else if is_http(base) {
+            resources = vec!["search".into(), "stream".into()];
+        }
     }
     if !is_http(base) && endpoints.is_empty() && theme.is_none() && extracted_dir.is_none() {
         return Err("This module's manifest has no base URL or endpoints.".into());
@@ -733,6 +875,126 @@ pub async fn lyrics(http: &reqwest::Client, module: &Module, track: &Track) -> O
     }
     found.provider_name = module.name.clone();
     Some(found)
+}
+
+// song facts and write-up returned by a metadata module
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SongMetadata {
+    pub about: Option<String>,
+    pub url: Option<String>,
+    pub album: Option<String>,
+    pub label: Option<String>,
+    pub release_date: Option<String>,
+    pub genres: Vec<String>,
+    pub writers: Vec<String>,
+    pub producers: Vec<String>,
+}
+
+// asks a metadata module for song facts and an about note
+pub async fn metadata(http: &reqwest::Client, module: &Module, track: &Track) -> Option<SongMetadata> {
+    let url = module.url("metadata", "metadata")?;
+    let mut query = vec![("title".to_string(), track.title.clone()), ("artist".to_string(), track.artist.clone())];
+    if let Some(a) = &track.album {
+        query.push(("album".into(), a.clone()));
+    }
+    if let Some(d) = track.duration_secs {
+        query.push(("duration".into(), d.to_string()));
+    }
+    query.extend(module.params());
+    let response = http.get(url).query(&query).timeout(ASK_TIMEOUT).send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = read_limited(response, MAX_METADATA_BYTES).await.ok()?;
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    parse_metadata(&body)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end().to_string()
+}
+
+const MAX_FACT_BYTES: usize = 256;
+const MAX_FACT_ITEMS: usize = 32;
+
+fn parse_metadata(v: &Value) -> Option<SongMetadata> {
+    let pick_str = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+    };
+    let pick_fact = |keys: &[&str]| pick_str(keys).map(|s| truncate_utf8(&s, MAX_FACT_BYTES));
+    let pick_list = |keys: &[&str]| -> Vec<String> {
+        for k in keys {
+            match v.get(*k) {
+                Some(Value::Array(arr)) => {
+                    let items: Vec<String> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .or_else(|| item.get("name").and_then(Value::as_str))
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| truncate_utf8(s, MAX_FACT_BYTES))
+                        })
+                        .take(MAX_FACT_ITEMS)
+                        .collect();
+                    if !items.is_empty() {
+                        return items;
+                    }
+                }
+                Some(Value::String(s)) => {
+                    let items: Vec<String> = s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(MAX_FACT_ITEMS)
+                        .map(|s| truncate_utf8(s, MAX_FACT_BYTES))
+                        .collect();
+                    if !items.is_empty() {
+                        return items;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
+    };
+    let release_date = ["releaseDate", "release_date", "released", "year"].iter().find_map(|k| {
+        v.get(*k).and_then(|val| {
+            val.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_utf8(s, MAX_FACT_BYTES))
+                .or_else(|| val.as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
+        })
+    });
+    let url = pick_str(&["url", "pageUrl", "sourceUrl", "link"]).filter(|u| is_http(u));
+    let about = pick_str(&["about", "description", "text", "meaning", "summary", "bio"]).map(|s| truncate_utf8(&s, MAX_ABOUT_BYTES));
+    let meta = SongMetadata {
+        about,
+        url,
+        album: pick_fact(&["album"]),
+        label: pick_fact(&["label", "recordLabel", "record_label"]),
+        release_date,
+        genres: pick_list(&["genres", "genre"]),
+        writers: pick_list(&["writers", "writtenBy", "written_by"]),
+        producers: pick_list(&["producers", "producedBy", "produced_by"]),
+    };
+    let has_any = meta.about.is_some()
+        || meta.album.is_some()
+        || meta.label.is_some()
+        || meta.release_date.is_some()
+        || !meta.genres.is_empty()
+        || !meta.writers.is_empty()
+        || !meta.producers.is_empty();
+    has_any.then_some(meta)
 }
 
 // asks a source for the same recording, or says why it can't play it
@@ -889,5 +1151,219 @@ mod tests {
         replace(&root, &mut modules, install_zip(&root, &valid, None).unwrap()).unwrap();
         assert!(!original.exists());
         assert_eq!(load(&root)[0].dir, modules[0].dir);
+    }
+
+    #[test]
+    fn metadata_manifest_and_response_parse_cleanly() {
+        let manifest = serde_json::json!({
+            "id": "digimuziek-discogs-credits",
+            "name": "Digimuziek Credits",
+            "version": "2.4",
+            "category": "info",
+            "resources": ["metadata"]
+        });
+        let module = parse_manifest(&manifest, "https://www.digimuziek.nl/mochy-credits.php", None, None).unwrap();
+        assert_eq!(module.id, "web.digimuziek-discogs-credits");
+        assert!(module.has_metadata());
+        assert!(!module.plays_songs());
+        assert_eq!(module.shelf(), Shelf::Sources);
+        assert_eq!(module.url("metadata", "metadata").as_deref(), Some("https://www.digimuziek.nl/mochy-credits.php/metadata"));
+
+        let payload = serde_json::json!({
+            "album": "Bohemian Rhapsody",
+            "label": "Parlophone",
+            "releaseDate": "1975",
+            "genres": ["Rock", "Pop"],
+            "writers": ["Freddie Mercury"],
+            "producers": ["Roy Thomas Baker", "Queen"],
+            "about": "CREDITS\nWritten by: Freddie Mercury",
+            "url": "https://www.discogs.com/release/1"
+        });
+        let meta = parse_metadata(&payload).unwrap();
+        assert_eq!(meta.album.as_deref(), Some("Bohemian Rhapsody"));
+        assert_eq!(meta.label.as_deref(), Some("Parlophone"));
+        assert_eq!(meta.release_date.as_deref(), Some("1975"));
+        assert_eq!(meta.genres, vec!["Rock", "Pop"]);
+        assert_eq!(meta.writers, vec!["Freddie Mercury"]);
+        assert_eq!(meta.producers, vec!["Roy Thomas Baker", "Queen"]);
+        assert_eq!(meta.about.as_deref(), Some("CREDITS\nWritten by: Freddie Mercury"));
+        assert_eq!(meta.url.as_deref(), Some("https://www.discogs.com/release/1"));
+
+        // non-http or hostless links are ignored, integer releaseDate and credit objects parse, and empty objects return None
+        let bad_url = serde_json::json!({ "about": "Hi", "url": "javascript:alert(1)" });
+        assert_eq!(parse_metadata(&bad_url).unwrap().url, None);
+        let hostless = serde_json::json!({ "about": "Hi", "url": "https://" });
+        assert_eq!(parse_metadata(&hostless).unwrap().url, None);
+        let rich = serde_json::json!({ "releaseDate": 1975, "writers": [{"name": "Freddie Mercury"}] });
+        let parsed = parse_metadata(&rich).unwrap();
+        assert_eq!(parsed.release_date.as_deref(), Some("1975"));
+        assert_eq!(parsed.writers, vec!["Freddie Mercury"]);
+        assert_eq!(parse_metadata(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn endpoint_only_metadata_manifest_and_query_preserving_urls_work() {
+        let ep_only = serde_json::json!({
+            "id": "ep-credits",
+            "name": "EP Credits",
+            "endpoints": { "metadata": "https://example.com/api/credits" }
+        });
+        let module = parse_manifest(&ep_only, "", None, Some("ep.zip")).unwrap();
+        assert!(module.has_metadata());
+        assert_eq!(module.url("metadata", "metadata").as_deref(), Some("https://example.com/api/credits"));
+
+        let rel_ep = serde_json::json!({
+            "id": "rel-credits",
+            "name": "Rel Credits",
+            "endpoints": { "metadata": "/v2/credits" }
+        });
+        let module = parse_manifest(&rel_ep, "https://example.com/mochy", None, None).unwrap();
+        assert!(module.has_metadata());
+        assert_eq!(module.url("metadata", "metadata").as_deref(), Some("https://example.com/v2/credits"));
+
+        let q_manifest = serde_json::json!({ "id": "q-mod", "name": "Q", "resources": ["metadata"] });
+        let q_module = parse_manifest(&q_manifest, "https://example.com/api.php?mode=mochy", None, None).unwrap();
+        assert_eq!(q_module.url("metadata", "metadata").as_deref(), Some("https://example.com/api.php/metadata?mode=mochy"));
+
+        // relative non-root endpoints, hostless URL rejection, and UTF-8-safe truncation
+        assert_eq!(resolve_endpoint("https://example.com/svc", "credits").as_deref(), Some("https://example.com/svc/credits"));
+        assert_eq!(resolve_endpoint("https://example.com/svc", "credits?fmt=json").as_deref(), Some("https://example.com/svc/credits?fmt=json"));
+        assert_eq!(resolve_endpoint("https://example.com/svc", "https://"), None);
+        assert_eq!(resolve_endpoint("https://example.com/svc", "javascript:alert(1)"), None);
+        assert_eq!(truncate_utf8("héllo", 2), "h");
+        assert_eq!(truncate_utf8("héllo", 3), "hé");
+    }
+
+    #[tokio::test]
+    async fn fetch_from_handles_manifest_json_homepage_url_and_standalone_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let body = if path == "/svc/manifest.json" {
+                    serde_json::json!({
+                        "id": "svc-credits",
+                        "name": "Svc Credits",
+                        "url": "https://homepage.example.com",
+                        "resources": ["metadata"]
+                    })
+                    .to_string()
+                } else if path == "/standalone.json" {
+                    serde_json::json!({
+                        "id": "standalone-credits",
+                        "name": "Standalone Credits",
+                        "endpoints": { "metadata": "https://api.example.com/meta" }
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let dir = std::env::temp_dir().join(format!("mochy-fetch-json-{}", uuid::Uuid::new_v4()));
+
+        // /manifest.json keeps its parent service URL instead of letting homepage "url" hijack base
+        let svc = fetch_from(&http, &dir, &format!("http://{addr}/svc/manifest.json")).await.unwrap();
+        assert_eq!(svc[0].base, format!("http://{addr}/svc"));
+        assert_eq!(svc[0].url("metadata", "metadata").as_deref(), Some(format!("http://{addr}/svc/metadata").as_str()));
+
+        // standalone .json fetches directly and doesn't inherit the .json file path as an HTTP base
+        let standalone = fetch_from(&http, &dir, &format!("http://{addr}/standalone.json")).await.unwrap();
+        assert!(standalone[0].has_metadata());
+        assert_eq!(standalone[0].url("metadata", "metadata").as_deref(), Some("https://api.example.com/meta"));
+        assert_eq!(standalone[0].url("lyrics", "lyrics"), None);
+
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_from_falls_back_on_non_manifest_json_and_queries_metadata() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                let body = if path == "/mod.php/manifest.json" {
+                    r#"{"error":"use root url"}"#.to_string()
+                } else if path == "/mod.php" {
+                    serde_json::json!({
+                        "id": "local-credits",
+                        "name": "Local Credits",
+                        "resources": ["metadata"],
+                        "settings": [{ "key": "lang", "default": "en" }]
+                    })
+                    .to_string()
+                } else if path.starts_with("/mod.php/metadata?") && path.contains("title=Bohemian") && path.contains("lang=en") {
+                    serde_json::json!({
+                        "album": "A Night at the Opera",
+                        "label": "EMI",
+                        "releaseDate": 1975,
+                        "genres": ["Rock"],
+                        "writers": [{ "name": "Freddie Mercury" }],
+                        "producers": ["Roy Thomas Baker"],
+                        "about": "Recorded at Rockfield Studios.",
+                        "url": "https://example.com/bohemian"
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let dir = std::env::temp_dir().join(format!("mochy-fetch-meta-{}", uuid::Uuid::new_v4()));
+        let link = format!("http://{addr}/mod.php");
+        let fetched = fetch_from(&http, &dir, &link).await.unwrap();
+        assert_eq!(fetched.len(), 1);
+        let module = &fetched[0];
+        assert_eq!(module.id, "web.local-credits");
+        assert!(module.has_metadata());
+
+        let track = Track {
+            title: "Bohemian Rhapsody".into(),
+            artist: "Queen".into(),
+            album: Some("A Night at the Opera".into()),
+            duration_secs: Some(354),
+        };
+        let meta = metadata(&http, module, &track).await.unwrap();
+        assert_eq!(meta.about.as_deref(), Some("Recorded at Rockfield Studios."));
+        assert_eq!(meta.label.as_deref(), Some("EMI"));
+        assert_eq!(meta.release_date.as_deref(), Some("1975"));
+        assert_eq!(meta.writers, vec!["Freddie Mercury"]);
+        assert_eq!(meta.url.as_deref(), Some("https://example.com/bohemian"));
+
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

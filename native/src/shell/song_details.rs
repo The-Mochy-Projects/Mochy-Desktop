@@ -8,8 +8,9 @@ use crate::backend::{format_bytes, CollectionId, StreamMeta};
 use crate::gfx::{Align, Color};
 use crate::pages::{Covers, Opened};
 use crate::theme::{bold, font, MENU_LIT, MENU_TILE, TEXT, TEXT_SECONDARY};
-use crate::ui::{col, div, icon, id, id_at, image, row, text, El, Id, Ui};
+use crate::ui::{col, div, icon, id, id_at, image, row, text, text_raw, El, Id, Ui};
 use crate::widgets::{bounce, hover};
+use mochy_core::modules::Module;
 use mochy_core::song_about::{AboutSource, SongAbout, StoreKind};
 use mochy_core::youtube::models::SongItem;
 use serde_json::json;
@@ -22,40 +23,88 @@ const ROW_H: f32 = 42.0;
 #[derive(Default)]
 pub(crate) struct SongAboutCache {
     song_id: Option<String>,
+    generation: u64,
     about: Option<SongAbout>,
 }
 
 impl SongAboutCache {
-    pub fn prepare(&mut self, song: &SongItem) {
-        if self.song_id.as_deref() != Some(song.id.as_str()) {
+    pub fn prepare(&mut self, song: &SongItem, modules: &[Module]) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.song_id.as_deref() != Some(song.id.as_str()) || self.about.is_none() {
             self.song_id = Some(song.id.clone());
-            self.about = Some(SongAbout::initial(song));
+            self.about = Some(SongAbout::initial_with_modules(song, modules));
         }
+        self.generation
     }
 
-    pub fn accept(&mut self, song_id: &str, about: SongAbout) {
-        if self.song_id.as_deref() == Some(song_id) {
+    pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.song_id = None;
+        self.about = None;
+    }
+
+    pub fn accept(&mut self, song_id: &str, generation: u64, about: SongAbout) {
+        if self.song_id.as_deref() == Some(song_id) && self.generation == generation {
             self.about = Some(about);
         }
     }
 
-    pub fn get(&self, song: &SongItem) -> SongAbout {
+    pub fn get(&self, song: &SongItem, modules: &[Module]) -> SongAbout {
         if self.song_id.as_deref() == Some(song.id.as_str()) {
             if let Some(about) = &self.about {
                 return about.clone();
             }
         }
-        SongAbout::initial(song)
+        SongAbout::initial_with_modules(song, modules)
     }
 }
 
-fn picked_source(shell: &Shell) -> AboutSource {
-    AboutSource::from_id(pref_str(&shell.settings, &["nowPlaying", "aboutSongSource"], "genius"))
+fn resolve_picked_source(saved: &str, about: &SongAbout) -> String {
+    if about.has_source(saved) {
+        saved.to_string()
+    } else if saved == "modules" {
+        about
+            .modules
+            .first()
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| AboutSource::Genius.id().to_string())
+    } else {
+        AboutSource::Genius.id().to_string()
+    }
 }
 
-fn set_picked_source(shell: &mut Shell, source: AboutSource) {
-    set_pref(&mut shell.settings, &["nowPlaying", "aboutSongSource"], json!(source.id()));
+fn picked_source(shell: &Shell, about: &SongAbout) -> String {
+    let saved = pref_str(&shell.settings, &["nowPlaying", "aboutSongSource"], AboutSource::Genius.id());
+    resolve_picked_source(saved, about)
+}
+
+fn set_picked_source(shell: &mut Shell, source_id: &str) {
+    set_pref(&mut shell.settings, &["nowPlaying", "aboutSongSource"], json!(source_id));
     shell.backend.update_settings(shell.settings.clone());
+}
+
+fn about_source_ids(about: &SongAbout) -> Vec<String> {
+    let mut ids: Vec<String> = AboutSource::ALL.into_iter().map(|s| s.id().to_string()).collect();
+    ids.extend(about.modules.iter().map(|m| m.id.clone()));
+    ids
+}
+
+fn module_initials(name: &str) -> String {
+    let mut chars = name
+        .split_whitespace()
+        .filter_map(|w| w.chars().find(|c| c.is_alphanumeric()))
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect::<String>();
+    if chars.chars().count() < 2 {
+        chars = name
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_uppercase)
+            .take(2)
+            .collect();
+    }
+    if chars.is_empty() { "MD".into() } else { chars }
 }
 
 // handles clicks for song details, about song, source picker and stream info inside the shared sheet
@@ -64,7 +113,7 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui, page: Page, song: &SongItem) {
         shell.sheet.step_back();
         return;
     }
-    let about = shell.song_about.get(song);
+    let about = shell.song_about.get(song, &shell.modules.list);
     match page {
         Page::SongDetails => {
             if ui.clicked(id("sd-about-preview")) || ui.clicked(id("sd-about-row")) {
@@ -98,15 +147,15 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui, page: Page, song: &SongItem) {
                 shell.sheet.set_page(Page::AboutSource);
                 return;
             }
-            let source = picked_source(shell);
+            let source = picked_source(shell, &about);
             if ui.clicked(id("sd-about-switch")) {
-                if let Some(other) = about.first_other_with_text(source) {
-                    set_picked_source(shell, other);
+                if let Some(other) = about.first_other_with_text_id(&source) {
+                    set_picked_source(shell, &other);
                 }
                 return;
             }
             if ui.clicked(id("sd-about-credit")) {
-                if let Some(url) = about.url_for(source) {
+                if let Some(url) = about.url_for_id(&source) {
                     let _ = mochy_core::integrations::open_in_browser(url);
                 }
                 return;
@@ -129,9 +178,9 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui, page: Page, song: &SongItem) {
             }
         }
         Page::AboutSource => {
-            for (i, src) in AboutSource::ALL.into_iter().enumerate() {
+            for (i, src_id) in about_source_ids(&about).into_iter().enumerate() {
                 if ui.clicked(id_at("sd-src-opt", i)) {
-                    set_picked_source(shell, src);
+                    set_picked_source(shell, &src_id);
                     shell.sheet.set_page(Page::AboutSong);
                     return;
                 }
@@ -147,8 +196,8 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui, page: Page, song: &SongItem) {
 }
 
 pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, page: Page, song: &SongItem, show_back: bool, scale: f32) -> (Vec<El<'a>>, f32) {
-    let about = shell.song_about.get(song);
-    let source = picked_source(shell);
+    let about = shell.song_about.get(song, &shell.modules.list);
+    let source = picked_source(shell, &about);
     let stream_meta = shell.stream_meta.clone();
     let audio_stats = shell.player.stats();
     let normalize = shell.settings.normalize_volume;
@@ -156,9 +205,9 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, page: Page, song: &SongI
     let shell_steering = shell.steered().is_some();
     let mut covers = shell.covers(scale);
     match page {
-        Page::SongDetails => build_details(ui, &mut covers, song, &about, source, has_stream(shell_steering, &steered, &stream_meta), show_back),
-        Page::AboutSong => build_about(ui, &mut covers, song, &about, source),
-        Page::AboutSource => build_about_source(ui, &about, source),
+        Page::SongDetails => build_details(ui, &mut covers, song, &about, &source, has_stream(shell_steering, &steered, &stream_meta), show_back),
+        Page::AboutSong => build_about(ui, &mut covers, song, &about, &source),
+        Page::AboutSource => build_about_source(ui, &about, &source),
         Page::StreamInfo => match &steered {
             Some((phone, stream)) => build_remote_stream(ui, &mut covers, song, phone, stream),
             None => build_stream(ui, &mut covers, song, stream_meta.as_ref(), audio_stats.as_ref(), normalize, song.source.is_none()),
@@ -201,13 +250,14 @@ fn build_details<'a>(
     covers: &mut Covers<'_>,
     song: &SongItem,
     about: &SongAbout,
-    picked: AboutSource,
+    picked: &str,
     has_stream: bool,
     show_back: bool,
 ) -> (Vec<El<'a>>, f32) {
-    let preview_src = about.preview_source(picked);
-    let preview_done = about.done_for(preview_src);
-    let preview_text = about.text_for(preview_src);
+    let preview_src = about.preview_source_id(picked);
+    let preview_label = about.source_label(&preview_src);
+    let preview_done = about.done_for_id(&preview_src);
+    let preview_text = about.text_for_id(&preview_src);
 
     let p_id = id("sd-about-preview");
     let p_lit = hover(ui, p_id);
@@ -215,9 +265,9 @@ fn build_details<'a>(
     if !preview_done {
         preview_body = preview_body.child(loading_bar(210.0, 10.0)).child(loading_bar(168.0, 10.0)).child(loading_bar(188.0, 10.0));
     } else if let Some(words) = preview_text {
-        preview_body = preview_body.child(text(words.to_string(), font(13.0, *TEXT).line_height(1.38).lines(4)));
+        preview_body = preview_body.child(text_raw(words.to_string(), font(13.0, *TEXT).line_height(1.38).lines(4)));
     } else {
-        preview_body = preview_body.child(text(crate::i18n::tr(format!("{} doesn't have anything about this song yet.", preview_src.label()).into()), font(12.5, MUTED).line_height(1.38).lines(3)));
+        preview_body = preview_body.child(text_raw(crate::i18n::tr(format!("{preview_label} doesn't have anything about this song yet.").into()).into_owned(), font(12.5, MUTED).line_height(1.38).lines(3)));
     }
     let preview_card = col()
         .id(p_id)
@@ -227,7 +277,7 @@ fn build_details<'a>(
         .radius(16.0)
         .bg(MENU_TILE.lerp(*MENU_LIT, p_lit))
         .child(preview_body)
-        .child(text(crate::i18n::tr(format!("provided by {}", preview_src.label().to_lowercase()).into()), font(11.0, MUTED).align(Align::Right)).w_full());
+        .child(text_raw(crate::i18n::tr(format!("provided by {}", preview_label.to_lowercase()).into()).into_owned(), font(11.0, MUTED).align(Align::Right).lines(1)).w_full());
 
     // artists and album grouped in one tile list like the rest of the player menu
     let mut nav_group = col().w_full().radius(16.0).bg(*MENU_TILE).clip();
@@ -332,7 +382,7 @@ fn loading_bullet<'a>(label: &'static str) -> El<'a> {
         .child(loading_bar(64.0, 9.0))
 }
 
-fn build_about<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &SongItem, about: &SongAbout, source: AboutSource) -> (Vec<El<'a>>, f32) {
+fn build_about<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &SongItem, about: &SongAbout, source: &str) -> (Vec<El<'a>>, f32) {
     let waiting = !about.facts_done();
     let mut facts = col().w_full().pad(12.0, 14.0, 12.0, 14.0).gap(2.0).radius(16.0).bg(*MENU_TILE).child(text("General Information", bold(13.5, *TEXT)).margin(0.0, 0.0, 6.0, 0.0));
     if let Some(g) = &about.genre {
@@ -365,50 +415,57 @@ fn build_about<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &SongItem, about:
         facts = facts.child(info_bullet("Length", &len));
     }
 
+    let source_label = about.source_label(source);
     let chip_id = id("sd-source-chip");
     let chip_lit = hover(ui, chip_id);
     let source_chip = row()
         .id(chip_id)
         .h(24.0)
+        .min_w(0.0)
         .px(10.0)
         .gap(5.0)
         .radius(12.0)
         .align_center()
+        .clip()
         .bg(Color::WHITE.with_alpha(0.08 + 0.08 * chip_lit))
-        .child(text(source.label(), font(11.5, *TEXT)))
-        .child(icon("swap", 11.0, *TEXT_SECONDARY));
+        .child(text_raw(source_label.to_string(), font(11.5, *TEXT).lines(1)).min_w(0.0))
+        .child(icon("swap", 11.0, *TEXT_SECONDARY).no_shrink());
 
-    let done = about.done_for(source);
-    let body_text = about.text_for(source);
+    let done = about.done_for_id(source);
+    let body_text = about.text_for_id(source);
     let mut card_inner = col()
         .w_full()
         .gap(8.0)
-        .child(row().w_full().justify_between().align_center().child(text("About", bold(13.5, *TEXT))).child(source_chip));
+        .child(row().w_full().gap(8.0).justify_between().align_center().child(text("About", bold(13.5, *TEXT)).no_shrink()).child(source_chip));
     if !done {
         card_inner = card_inner.child(loading_bar(240.0, 10.0)).child(loading_bar(190.0, 10.0)).child(loading_bar(210.0, 10.0));
     } else if let Some(words) = body_text {
-        card_inner = card_inner.child(text(words.to_string(), font(13.0, *TEXT).line_height(1.42)));
+        card_inner = card_inner.child(text_raw(words.to_string(), font(13.0, *TEXT).line_height(1.42)));
     } else {
-        card_inner = card_inner.child(text(crate::i18n::tr(format!("{} doesn't have anything about this song yet.", source.label()).into()), font(12.5, MUTED).line_height(1.38)));
-        if let Some(other) = about.first_other_with_text(source) {
+        card_inner = card_inner.child(text_raw(crate::i18n::tr(format!("{source_label} doesn't have anything about this song yet.").into()).into_owned(), font(12.5, MUTED).line_height(1.38)));
+        if let Some(other) = about.first_other_with_text_id(source) {
+            let other_label = about.source_label(&other);
             let sw = id("sd-about-switch");
             let sw_lit = hover(ui, sw);
             card_inner = card_inner.child(
-                row()
-                    .id(sw)
-                    .self_start()
-                    .h(28.0)
-                    .px(12.0)
-                    .radius(14.0)
-                    .center()
-                    .bg(Color::WHITE.with_alpha(0.18 + 0.1 * sw_lit))
-                    .child(text(crate::i18n::tr(format!("Read it on {}", other.label()).into()), bold(11.5, *TEXT))),
+                row().w_full().child(
+                    row()
+                        .id(sw)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(14.0)
+                        .center()
+                        .clip()
+                        .bg(Color::WHITE.with_alpha(0.18 + 0.1 * sw_lit))
+                        .child(text_raw(crate::i18n::tr(format!("Read it on {other_label}").into()).into_owned(), bold(11.5, *TEXT).lines(1)).min_w(0.0)),
+                ),
             );
         }
     }
     let credit_id = id("sd-about-credit");
-    let credit_lit = if about.url_for(source).is_some() { hover(ui, credit_id) } else { 0.0 };
-    let credit = text(crate::i18n::tr(format!("provided by {}", source.label().to_lowercase()).into()), font(11.5, MUTED.lerp(*TEXT, credit_lit * 0.6)).align(Align::Right))
+    let credit_lit = if about.url_for_id(source).is_some() { hover(ui, credit_id) } else { 0.0 };
+    let credit = text_raw(crate::i18n::tr(format!("provided by {}", source_label.to_lowercase()).into()).into_owned(), font(11.5, MUTED.lerp(*TEXT, credit_lit * 0.6)).align(Align::Right).lines(1))
         .id(credit_id)
         .w_full()
         .margin(6.0, 0.0, 0.0, 0.0);
@@ -475,26 +532,30 @@ fn store_style(kind: StoreKind) -> (Color, Color, &'static str) {
     }
 }
 
-fn build_about_source<'a>(ui: &mut Ui, about: &SongAbout, selected: AboutSource) -> (Vec<El<'a>>, f32) {
+fn build_about_source<'a>(ui: &mut Ui, about: &SongAbout, selected: &str) -> (Vec<El<'a>>, f32) {
+    let sources = about_source_ids(about);
+    let count = sources.len();
     let mut list = col().w_full().radius(16.0).bg(*MENU_TILE).clip();
-    for (i, src) in AboutSource::ALL.into_iter().enumerate() {
+    for (i, src_id) in sources.into_iter().enumerate() {
         let me = id_at("sd-src-opt", i);
         let lit = hover(ui, me);
-        let picked = src == selected;
-        let preview = if !about.done_for(src) {
-            "Looking...".to_string()
+        let picked = src_id == selected;
+        let label = about.source_label(&src_id).to_string();
+        let preview = if !about.done_for_id(&src_id) {
+            crate::i18n::tr_str("Looking...").to_string()
         } else {
             about
-                .text_for(src)
+                .text_for_id(&src_id)
                 .and_then(|t| t.lines().find(|l| !l.trim().is_empty()).map(str::trim))
-                .unwrap_or("Nothing about this song yet")
+                .unwrap_or_else(|| crate::i18n::tr_str("Nothing about this song yet"))
                 .to_string()
         };
-        let (mark, bg, fg) = match src {
-            AboutSource::Genius => ("G", Color::hex(0xffff64), Color::BLACK),
-            AboutSource::Wikipedia => ("W", Color::WHITE, Color::BLACK),
-            AboutSource::Musixmatch => ("M", Color::hex(0xff6050), Color::WHITE),
-            AboutSource::YouTube => ("YT", Color::hex(0xff0033), Color::WHITE),
+        let (mark, bg, fg) = match AboutSource::from_id_exact(&src_id) {
+            Some(AboutSource::Genius) => ("G".to_string(), Color::hex(0xffff64), Color::BLACK),
+            Some(AboutSource::Wikipedia) => ("W".to_string(), Color::WHITE, Color::BLACK),
+            Some(AboutSource::Musixmatch) => ("M".to_string(), Color::hex(0xff6050), Color::WHITE),
+            Some(AboutSource::YouTube) => ("YT".to_string(), Color::hex(0xff0033), Color::WHITE),
+            None => (module_initials(&label), Color::hex(0x3a3a44), Color::WHITE),
         };
         list = list.child(
             row()
@@ -504,14 +565,14 @@ fn build_about_source<'a>(ui: &mut Ui, about: &SongAbout, selected: AboutSource)
                 .gap(11.0)
                 .align_center()
                 .bg(MENU_LIT.with_alpha(lit))
-                .child(row().size(32.0, 32.0).radius(9.0).center().no_shrink().bg(bg).child(text(mark, bold(13.0, fg))))
+                .child(row().size(32.0, 32.0).radius(9.0).center().no_shrink().bg(bg).child(text_raw(mark, bold(13.0, fg))))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(text(src.label(), bold(13.5, *TEXT)))
-                        .child(text(preview, font(11.5, MUTED).line_height(1.28).lines(2))),
+                        .child(text_raw(label, bold(13.5, *TEXT).lines(1)))
+                        .child(text_raw(preview, font(11.5, MUTED).line_height(1.28).lines(2))),
                 )
                 .child(
                     div()
@@ -524,7 +585,7 @@ fn build_about_source<'a>(ui: &mut Ui, about: &SongAbout, selected: AboutSource)
                 ),
         );
     }
-    (vec![head(ui, "About from"), list], 20.0 + 40.0 + 8.0 + 4.0 * 64.0)
+    (vec![head(ui, "About from"), list], 20.0 + 40.0 + 8.0 + count as f32 * 72.0)
 }
 
 fn build_stream<'a>(
@@ -792,5 +853,74 @@ fn container_name(mime: &str) -> Option<&'static str> {
         "audio/mpeg" => Some("MP3"),
         "audio/wav" | "audio/x-wav" => Some("WAV"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mochy_core::song_about::ModuleAbout;
+    use mochy_core::youtube::models::ArtistRef;
+
+    fn sample_song(id: &str) -> SongItem {
+        SongItem {
+            id: id.into(),
+            title: "Bohemian Rhapsody".into(),
+            artists: vec![ArtistRef { name: "Queen".into(), id: None }],
+            album: None,
+            duration: Some(354),
+            thumbnail: String::new(),
+            explicit: false,
+            music_video_type: None,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn song_about_cache_ignores_stale_generations_and_clears() {
+        let song = sample_song("song-1");
+        let mut cache = SongAboutCache::default();
+        let gen1 = cache.prepare(&song, &[]);
+        let gen2 = cache.prepare(&song, &[]);
+        assert_ne!(gen1, gen2);
+
+        let mut stale = SongAbout::initial(&song);
+        stale.genius_about = Some("stale".into());
+        cache.accept(&song.id, gen1, stale);
+        assert_eq!(cache.get(&song, &[]).genius_about, None);
+
+        let mut fresh = SongAbout::initial(&song);
+        fresh.genius_about = Some("fresh".into());
+        cache.accept(&song.id, gen2, fresh);
+        assert_eq!(cache.get(&song, &[]).genius_about.as_deref(), Some("fresh"));
+
+        cache.clear();
+        let mut after_clear = SongAbout::initial(&song);
+        after_clear.genius_about = Some("late".into());
+        cache.accept(&song.id, gen2, after_clear);
+        assert_eq!(cache.get(&song, &[]).genius_about, None);
+    }
+
+    #[test]
+    fn about_source_ids_and_module_initials_handle_custom_modules() {
+        let mut about = SongAbout::initial(&sample_song("song-1"));
+        about.modules.push(ModuleAbout {
+            id: "web.digimuziek-discogs-credits".into(),
+            name: "Digimuziek Credits".into(),
+            about: None,
+            url: None,
+            done: true,
+        });
+        assert_eq!(
+            about_source_ids(&about),
+            vec!["genius", "wikipedia", "musixmatch", "youtube", "web.digimuziek-discogs-credits"]
+        );
+        // phone's "modules" preference maps to the first enabled metadata module
+        assert_eq!(resolve_picked_source("modules", &about), "web.digimuziek-discogs-credits");
+        assert_eq!(resolve_picked_source("web.removed", &about), "genius");
+        assert_eq!(module_initials("Digimuziek Credits"), "DC");
+        assert_eq!(module_initials("Discogs"), "DI");
+        assert_eq!(module_initials("Étoile Nord"), "ÉN");
+        assert_eq!(module_initials("---"), "MD");
     }
 }
