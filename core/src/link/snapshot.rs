@@ -162,7 +162,9 @@ pub fn read(path: &Path, device_id: &str, events_since: i64) -> rusqlite::Result
     let sql = format!("SELECT id, name, {cover_expr}, {style_expr}, {desc_expr} FROM playlist ORDER BY name");
 
     let mut names: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
-    if let Ok(mut stmt) = db.prepare(&sql) {
+    // playlists that can't all be read are an error, one left out would look like it was deleted on the phone
+    {
+        let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -172,24 +174,27 @@ pub fn read(path: &Path, device_id: &str, events_since: i64) -> rusqlite::Result
                 r.get::<_, Option<String>>(4)?,
             ))
         })?;
-        for (pid, name, cov, style, desc) in rows.flatten() {
+        for row in rows {
+            let (pid, name, cov, style, desc) = row?;
             let cover = playlist_cover_from_raw(cov, device_id, &pid).or_else(|| playlist_cover_from_raw(style, device_id, &pid));
             let description = desc.map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
             names.push((pid, name, cover, description));
         }
     }
     let mut members: HashMap<String, Vec<String>> = HashMap::new();
-    if let Ok(mut stmt) = db.prepare("SELECT playlistId, songId FROM playlist_song_map ORDER BY playlistId, position") {
+    {
+        let mut stmt = db.prepare("SELECT playlistId, songId FROM playlist_song_map ORDER BY playlistId, position")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        for (pid, sid) in rows.flatten() {
+        for row in rows {
+            let (pid, sid) = row?;
             members.entry(pid).or_default().push(sid);
         }
     }
     for (pid, name, cover, description) in names {
-        if let Some(ids) = members.remove(&pid) {
-            remote.playlists.push(RemotePlaylist { id: pid, name, song_ids: ids, cover, description, cover_bytes: None });
-        }
+        let ids = members.remove(&pid).unwrap_or_default();
+        remote.playlists.push(RemotePlaylist { id: pid, name, song_ids: ids, cover, description, cover_bytes: None });
     }
+    remote.playlist_rows = db.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'playlist_song_map'", [], |r| r.get(0)).unwrap_or(0);
 
     // events_since and the mark handed back stay on the phone's own clock, it's only ever compared with the phone's own column
     if let Ok(mut stmt) = db.prepare("SELECT songId, timestamp, playTime FROM event WHERE timestamp > ?1 ORDER BY timestamp DESC LIMIT 20000") {

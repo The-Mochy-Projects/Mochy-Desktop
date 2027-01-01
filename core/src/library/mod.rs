@@ -28,7 +28,7 @@ pub struct LibrarySong {
     pub listened_ms: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalPlaylist {
     pub id: String,
@@ -138,6 +138,8 @@ pub struct RemoteLibrary {
     pub events: Vec<(String, i64, i64)>,
     // the newest play's time as the device itself wrote it, for asking only for what came after next time
     pub events_mark: Option<i64>,
+    // how many songs were ever put in its playlists, which only goes down when the library is put back from a backup
+    pub playlist_rows: i64,
 }
 
 // what another device pushed here, the songs it talks about, its plays and what it liked or unliked
@@ -1136,6 +1138,28 @@ impl Library {
             }
         }
         self.commit(&mut current, store)?;
+        Ok(())
+    }
+
+    // changes this computer's playlists in one go, taking songs that are new here from the ones given
+    pub async fn change_playlists(&self, songs: &HashMap<String, SongItem>, change: impl FnOnce(&mut Vec<LocalPlaylist>)) -> Result<(), String> {
+        let mut current = self.data.write().await;
+        let mut store = current.clone();
+        change(&mut store.playlists);
+        if store.playlists == current.playlists {
+            return Ok(());
+        }
+        for id in store.playlists.iter().flat_map(|p| p.song_ids.clone()).collect::<Vec<_>>() {
+            if let Some(song) = songs.get(&id).filter(|_| !store.songs.contains_key(&id)) {
+                Self::upsert_song(&mut store, song);
+            }
+        }
+        let covers: Vec<String> = current.playlists.iter().filter(|p| !store.playlists.iter().any(|q| q.id == p.id)).filter_map(|p| p.cover.clone()).collect();
+        self.commit(&mut current, store)?;
+        drop(current);
+        for cover in covers {
+            self.remove_managed_cover(Some(&cover));
+        }
         Ok(())
     }
 

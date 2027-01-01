@@ -49,6 +49,7 @@ pub fn open(path: &Path, covers: &Path) -> Result<Backup, String> {
     let name = [LIBRARY, OLD_LIBRARY].into_iter().find(|name| zip.index_for_name(name).is_some()).ok_or(NOT_OURS)?;
     let unpacked = Unpacked::take(&mut zip, name, covers.parent().unwrap_or(covers))?;
     let mut remote = snapshot::read(&unpacked.0, "import", i64::MIN).map_err(|_| DAMAGED)?;
+    remote.playlists.retain(|p| !p.song_ids.is_empty());
     let details = details(&unpacked.0);
     let left_behind = leave_files_behind(&mut remote);
     let lists = std::mem::take(&mut remote.playlists);
