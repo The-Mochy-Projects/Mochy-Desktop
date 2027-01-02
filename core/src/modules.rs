@@ -5,7 +5,7 @@ use crate::lyrics::models::{Lyrics, LyricsProvider};
 use crate::lyrics::parser::LyricsParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -244,6 +244,7 @@ pub struct Found {
     pub url: String,
     pub module: String,
     pub format: String,
+    pub headers: HashMap<String, String>,
     pub sample_rate: Option<i64>,
     pub seconds: Option<i64>,
     // a song that comes in pieces, with the first one already here

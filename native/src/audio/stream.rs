@@ -16,6 +16,7 @@ struct Bytes {
     total: Option<u64>,
     done: bool,
     failed: bool,
+    failure: Option<String>,
     // the player moved on, so the download stops and a decoder waiting on it lets go
     dropped: bool,
 }
@@ -79,6 +80,17 @@ impl StreamBuffer {
         }
     }
 
+    pub fn fail(&self, reason: String) {
+        if let Backing::Memory { bytes, arrived } = &self.backing {
+            if let Ok(mut b) = bytes.lock() {
+                b.done = true;
+                b.failed = true;
+                b.failure = Some(reason);
+            }
+            arrived.notify_all();
+        }
+    }
+
     // nobody wants this song any more, without it a decoder stuck waiting on a slow download ignores every song after it
     pub fn abandon(&self) {
         if let Backing::Memory { bytes, arrived } = &self.backing {
@@ -104,6 +116,13 @@ impl StreamBuffer {
         match &self.backing {
             Backing::Memory { bytes, .. } => bytes.lock().map(|b| b.failed).unwrap_or(true),
             Backing::File { .. } => false,
+        }
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        match &self.backing {
+            Backing::Memory { bytes, .. } => bytes.lock().ok()?.failure.clone(),
+            Backing::File { .. } => None,
         }
     }
 
@@ -294,6 +313,14 @@ mod tests {
         buffer.abandon();
         assert_eq!(buffer.len(), 0);
         assert!(buffer.dropped() && buffer.failed());
+    }
+
+    #[test]
+    fn failed_download_keeps_its_reason() {
+        let buffer = StreamBuffer::new();
+        buffer.fail("Monochrome returned HTTP 403.".into());
+        assert!(buffer.failed());
+        assert_eq!(buffer.failure().as_deref(), Some("Monochrome returned HTTP 403."));
     }
 
     #[test]

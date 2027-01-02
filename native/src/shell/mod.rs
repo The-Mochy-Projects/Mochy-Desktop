@@ -869,6 +869,16 @@ impl Shell {
             Reply::Modules(list) => {
                 self.modules.adding = false;
                 self.modules.list = list;
+                let monochrome = self.modules.list.iter().find(|module| {
+                    module.id == mochy_core::modules::sources::MONOCHROME_SOURCE
+                        && module.enabled
+                        && module.missing().is_some()
+                        && self.modules.check(&module.id).is_none()
+                }).cloned();
+                if let Some(module) = monochrome {
+                    self.modules.start_check(&module.id);
+                    self.backend.module_check(module);
+                }
             }
             Reply::ModuleCatalog(result) => self.modules.accept_catalog(result),
             Reply::ModuleChecked { id, result } => self.modules.accept_check(id, result),

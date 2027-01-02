@@ -758,27 +758,40 @@ impl Backend {
                                         let result = Err("This download is no longer available.".into());
                                         return Ok(Some(Reply::Stream { song_id, handoff, result }));
                                     }
-                                    if fresh {
-                                        innertube.invalidate_stream(&song_id).await;
-                                    }
-                                    let (first, last) = match song.source {
-                                        None => modules::around_youtube(&mods.read().await, pick.as_deref()),
-                                        Some(_) => Default::default(),
-                                    };
-                                    let result = match linked_or_local(&link, &local, &song).await {
-                                        Some(found) => found,
-                                        None => {
-                                            // a source somebody picked by hand for this song isn't second guessed
-                                            let wish = Wish { compares: wish.compares && pick.is_none(), ..wish };
-                                            match find_audio(&innertube, &first, &last, &song, &wish).await {
-                                                Ok(Audio::Module(found)) => {
-                                                    if library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
-                                                        let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
+                                    let result = if song.source.as_deref() == Some(mochy_core::modules::sources::MONOCHROME_SOURCE) {
+                                        let module = mods
+                                            .read()
+                                            .await
+                                            .iter()
+                                            .find(|module| module.id == mochy_core::modules::sources::MONOCHROME_SOURCE)
+                                            .cloned();
+                                        match module {
+                                            Some(module) => play_monochrome(&innertube, &module, &song).await,
+                                            None => Err("The Monochrome source is no longer available.".into()),
+                                        }
+                                    } else {
+                                        if fresh {
+                                            innertube.invalidate_stream(&song_id).await;
+                                        }
+                                        let (first, last) = match song.source {
+                                            None => modules::around_youtube(&mods.read().await, pick.as_deref()),
+                                            Some(_) => Default::default(),
+                                        };
+                                        match linked_or_local(&link, &local, &song).await {
+                                            Some(found) => found,
+                                            None => {
+                                                // a source somebody picked by hand for this song isn't second guessed
+                                                let wish = Wish { compares: wish.compares && pick.is_none(), ..wish };
+                                                match find_audio(&innertube, &first, &last, &song, &wish).await {
+                                                    Ok(Audio::Module(found)) => {
+                                                        if library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
+                                                            let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
+                                                        }
+                                                        Ok(start_module_stream(&innertube, &song.id, found))
                                                     }
-                                                    Ok(start_module_stream(&innertube, &song.id, found))
+                                                    Ok(Audio::YouTube(id, info)) => Ok(start_youtube_stream(&innertube, id, info, &wish)),
+                                                    Err(reason) => Err(reason),
                                                 }
-                                                Ok(Audio::YouTube(id, info)) => Ok(start_youtube_stream(&innertube, id, info, &wish)),
-                                                Err(reason) => Err(reason),
                                             }
                                         }
                                     };
@@ -1328,33 +1341,80 @@ impl Backend {
                                 },
                                 Request::LastfmConnect { key, secret } => Some(Reply::Integration(lastfm_sign_in(&innertube.http, &key, &secret).await)),
                                 Request::Search { query, filter, hide_explicit } => {
-                                    let result = match filter.as_deref() {
-                                        None => innertube.search_summary(&query).await.map(|s| {
-                                            let top = s.top.filter(|item| !hide_explicit || !is_explicit_item(item));
-                                            let sections = s
-                                                .sections
-                                                .into_iter()
-                                                .filter_map(|mut sec| {
-                                                    sec.items = strip_explicit(sec.items, hide_explicit);
-                                                    (!sec.items.is_empty()).then_some(sec)
-                                                })
-                                                .collect();
-                                            SearchOutcome {
-                                                top,
-                                                sections,
-                                                items: Vec::new(),
-                                                corrected_query: s.corrected_query,
-                                                did_you_mean: s.did_you_mean,
-                                                continuation: None,
-                                            }
-                                        }),
-                                        Some(f) => innertube.search(&query, f).await.map(|r| SearchOutcome {
-                                            items: strip_explicit(r.items, hide_explicit),
-                                            continuation: r.continuation,
-                                            ..SearchOutcome::default()
-                                        }),
+                                    let include_monochrome = filter.as_deref().is_none_or(|name| name == "songs");
+                                    let monochrome_module = if include_monochrome {
+                                        mods.read().await.iter().find(|module| module.id == mochy_core::modules::sources::MONOCHROME_SOURCE && module.enabled).cloned()
+                                    } else {
+                                        None
                                     };
-                                    Some(Reply::Search { query, filter, result: result.map_err(|_| "Couldn't search right now. Check your connection and try again.".to_string()) })
+                                    let monochrome_search = async {
+                                        match monochrome_module.as_ref() {
+                                            Some(module) => mochy_core::modules::sources::search_tracks(&innertube.http, module, &query).await,
+                                            None => Ok(Vec::new()),
+                                        }
+                                    };
+                                    let (result, monochrome) = match filter.as_deref() {
+                                        None => {
+                                            let (result, monochrome) = tokio::join!(innertube.search_summary(&query), monochrome_search);
+                                            (result.map(|s| {
+                                                let top = s.top.filter(|item| !hide_explicit || !is_explicit_item(item));
+                                                let sections = s
+                                                    .sections
+                                                    .into_iter()
+                                                    .filter_map(|mut sec| {
+                                                        sec.items = strip_explicit(sec.items, hide_explicit);
+                                                        (!sec.items.is_empty()).then_some(sec)
+                                                    })
+                                                    .collect();
+                                                SearchOutcome {
+                                                    top,
+                                                    sections,
+                                                    items: Vec::new(),
+                                                    corrected_query: s.corrected_query,
+                                                    did_you_mean: s.did_you_mean,
+                                                    continuation: None,
+                                                }
+                                            }), monochrome)
+                                        }
+                                        Some(f) => {
+                                            let (result, monochrome) = tokio::join!(innertube.search(&query, f), monochrome_search);
+                                            (result.map(|r| SearchOutcome {
+                                                items: strip_explicit(r.items, hide_explicit),
+                                                continuation: r.continuation,
+                                                ..SearchOutcome::default()
+                                            }), monochrome)
+                                        }
+                                    };
+                                    let mut result = result.map_err(|_| "Couldn't search right now. Check your connection and try again.".to_string());
+                                    let tracks = match monochrome {
+                                        Ok(tracks) => tracks.into_iter().filter(|track| !hide_explicit || !track.explicit).collect::<Vec<_>>(),
+                                        Err(error) => {
+                                            crate::diag::log(&format!("[Monochrome] Catalog search failed: {error}"));
+                                            Vec::new()
+                                        }
+                                    };
+                                    if !tracks.is_empty() {
+                                        if let Err(error) = &result {
+                                            crate::diag::log(&format!("[YouTube Music] Catalog search failed: {error}"));
+                                            result = Ok(SearchOutcome::default());
+                                        }
+                                        if let Ok(outcome) = &mut result {
+                                            let items = tracks.into_iter().map(mochy_core::youtube::models::YTItem::Song).collect::<Vec<_>>();
+                                            if filter.is_none() {
+                                                outcome.sections.push(mochy_core::youtube::models::FeedSection {
+                                                    title: "Monochrome".into(),
+                                                    label: None,
+                                                    thumbnail: None,
+                                                    more_browse_id: None,
+                                                    more_params: None,
+                                                    items,
+                                                });
+                                            } else if filter.as_deref() == Some("songs") {
+                                                outcome.items.extend(items);
+                                            }
+                                        }
+                                    }
+                                    Some(Reply::Search { query, filter, result })
                                 }
                                 Request::SearchMore { query, filter, token, hide_explicit } => {
                                     let result = innertube
@@ -1491,8 +1551,37 @@ impl Backend {
                                 }
                                 Request::ModuleShare(module) => module_store::share(&module).await.map(|told| told.map_or_else(Reply::Toast, Reply::Cheer)),
                                 Request::ModuleCheck(module) => {
-                                    let result = modules::sources::check(&innertube.http, &module).await;
-                                    Some(Reply::ModuleChecked { id: module.id, result })
+                                    if module.id == mochy_core::modules::sources::MONOCHROME_SOURCE {
+                                        #[cfg(windows)]
+                                        {
+                                            let http = innertube.http.clone();
+                                            let id = module.id.clone();
+                                            let out = outgoing.clone();
+                                            let awake = wake.clone();
+                                            tokio::spawn(async move {
+                                                let result = async {
+                                                    let challenge = crate::monochrome_challenge::Challenge::open()?;
+                                                    let token = challenge.token().await?;
+                                                    mochy_core::modules::sources::authenticate_monochrome(&http, &token).await
+                                                }
+                                                .await;
+                                                if out.send(Reply::ModuleChecked { id, result }).is_ok() {
+                                                    awake();
+                                                }
+                                            });
+                                            None
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            Some(Reply::ModuleChecked {
+                                                id: module.id,
+                                                result: Err("In-app Monochrome verification is currently available on Windows desktop.".into()),
+                                            })
+                                        }
+                                    } else {
+                                        let result = modules::sources::check(&innertube.http, &module).await;
+                                        Some(Reply::ModuleChecked { id: module.id, result })
+                                    }
                                 }
                                 Request::Profile(edit) => {
                                     let news = tokio::task::spawn_blocking(move || match edit {
@@ -2347,7 +2436,7 @@ fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules
         tokio::spawn(download_pieces(innertube.play_http(), pieces, found.start, buffer.clone()));
         return Playable { buffer, duration, loudness_db: None, meta };
     }
-    let info = module_link(found.url, meta.codec.clone());
+    let info = module_link(found.url, meta.codec.clone(), found.headers);
     tokio::spawn(download(innertube.clone(), song_id.to_string(), Wish::default(), info, buffer.clone()));
     Playable { buffer, duration, loudness_db: None, meta }
 }
@@ -2358,12 +2447,22 @@ fn module_meta(song_id: &str, found: &modules::Found) -> StreamMeta {
     StreamMeta { provider, codec, sample_rate: found.sample_rate, media_id: song_id.to_string(), ..StreamMeta::default() }
 }
 
+async fn play_monochrome(innertube: &Arc<InnerTube>, module: &Module, song: &SongItem) -> Result<Playable, String> {
+    let track_id = song
+        .id
+        .strip_prefix(mochy_core::modules::sources::MONOCHROME_TRACK_PREFIX)
+        .ok_or("This Monochrome search result has an invalid track ID.")?;
+    let mut found = modules::sources::play_track(&innertube.http, module, track_id).await?;
+    found.seconds = song.duration;
+    Ok(start_module_stream(innertube, &song.id, found))
+}
+
 // a source's link as the same thing youtube gives, one that never runs out so nobody asks for a fresh one
-fn module_link(url: String, codec: String) -> StreamInfo {
+fn module_link(url: String, codec: String, headers: HashMap<String, String>) -> StreamInfo {
     StreamInfo {
         url,
         proxy_url: String::new(),
-        headers: Default::default(),
+        headers,
         codec,
         sample_rate: None,
         bitrate: None,
@@ -2527,7 +2626,7 @@ async fn save_download(innertube: &InnerTube, downloads: &Downloads, song: &Song
 async fn save_module_audio(innertube: &InnerTube, song_id: &str, found: modules::Found, file: &mut FileTarget<'_>) -> Result<(), String> {
     let codec = found.format.to_uppercase();
     let Some(pieces) = found.pieces else {
-        return transfer_audio(innertube, song_id, &Wish::default(), module_link(found.url, codec), &mut Transfer::File(file)).await;
+        return transfer_audio(innertube, song_id, &Wish::default(), module_link(found.url, codec, found.headers), &mut Transfer::File(file)).await;
     };
     file.total = Some(pieces.size);
     let mut is_written = file.write(&found.start).is_ok();
@@ -2544,8 +2643,13 @@ async fn save_module_audio(innertube: &InnerTube, song_id: &str, found: modules:
 
 // the whole song a chunk at a time into the buffer the decoder reads from, a link that stops working is swapped for a fresh one and the download carries on from the same byte
 async fn download(innertube: Arc<InnerTube>, song_id: String, wish: Wish, info: StreamInfo, buffer: Arc<StreamBuffer>) {
-    let ok = transfer_audio(&innertube, &song_id, &wish, info, &mut Transfer::Stream(&buffer)).await.is_ok();
-    buffer.finish(ok);
+    match transfer_audio(&innertube, &song_id, &wish, info, &mut Transfer::Stream(&buffer)).await {
+        Ok(()) => buffer.finish(true),
+        Err(reason) => {
+            crate::diag::log(&format!("Audio download failed for {song_id}: {reason}"));
+            buffer.fail(reason);
+        }
+    }
 }
 
 enum Transfer<'a, 'report> {

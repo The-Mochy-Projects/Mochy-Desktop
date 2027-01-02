@@ -1,0 +1,9 @@
+{
+  "id": "monochrome",
+  "name": "Monochrome",
+  "version": "1.0",
+  "author": "Mochy",
+  "description": "Search Monochrome's lossless catalog and play FLAC directly. Complete in-app verification to enable playback; repeat after the session expires.",
+  "icon": "icon.svg",
+  "resources": ["stream"]
+}
