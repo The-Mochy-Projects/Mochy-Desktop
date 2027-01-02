@@ -1,0 +1,14 @@
+{
+  "id": "monochrome",
+  "name": "Monochrome",
+  "version": "3.0",
+  "author": "shech_dc",
+  "description": "Legacy PowerShell bridge, superseded by Mochy's built-in Monochrome source.",
+  "base": "http://127.0.0.1:18743",
+  "icon": "icon.svg",
+  "resources": ["search", "stream"],
+  "endpoints": {
+    "search": "http://127.0.0.1:18743/catalog/search/tracks",
+    "stream": "http://127.0.0.1:18743/v2/play?q=lossless"
+  }
+}

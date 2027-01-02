@@ -18,6 +18,8 @@ mod imports;
 mod instance;
 mod mcp;
 mod module_store;
+#[cfg(windows)]
+mod monochrome_challenge;
 mod own_pictures;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod rehearsal;
@@ -166,6 +168,11 @@ pub fn run() {
     // the sign in page of another service, opened by the mochy that's already running
     if let Some(at) = args.iter().position(|a| a == sign_in::FLAG) {
         sign_in::run(args.get(at + 1).map_or("", String::as_str));
+        return;
+    }
+    #[cfg(windows)]
+    if args.iter().any(|a| a == monochrome_challenge::FLAG) {
+        monochrome_challenge::run();
         return;
     }
     let gpu_prefs = gfx::GpuPrefs::from_args(&args);

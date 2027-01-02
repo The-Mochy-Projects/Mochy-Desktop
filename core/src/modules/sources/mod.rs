@@ -1,6 +1,7 @@
 // where songs can come from, the sources that came over from the phone each in their own file, and one for modules added by link
 
 mod jiosaavn;
+mod monochrome;
 mod navidrome;
 mod web;
 
@@ -11,13 +12,18 @@ use serde_json::Value;
 use std::time::Duration;
 
 const ASK_TIMEOUT: Duration = Duration::from_secs(8);
+pub const MONOCHROME_SOURCE: &str = "monochrome";
+pub const MONOCHROME_TRACK_PREFIX: &str = "monochrome:";
 
 pub fn is_native(id: &str) -> bool {
-    matches!(id, jiosaavn::ID | navidrome::ID)
+    matches!(id, jiosaavn::ID | monochrome::ID | navidrome::ID)
 }
 
 // the same recording at this source, or why it can't be played from there
 pub async fn find(http: &reqwest::Client, module: &Module, track: &Track) -> Result<Found, String> {
+    if module.id == monochrome::ID {
+        return monochrome::find(http, module, track).await;
+    }
     let found = match module.id.as_str() {
         jiosaavn::ID => jiosaavn::find(http, module, track).await,
         navidrome::ID => navidrome::find(http, module, track).await,
@@ -28,16 +34,41 @@ pub async fn find(http: &reqwest::Client, module: &Module, track: &Track) -> Res
 
 // what a source still needs before it can play anything, in words for its page
 pub fn missing(module: &Module) -> Option<&'static str> {
-    (module.id == navidrome::ID && !navidrome::is_set_up(module)).then_some("Fill in your server, name and password first.")
+    if module.id == monochrome::ID && !monochrome::has_session() {
+        Some("Check the server and complete Monochrome verification first.")
+    } else if module.id == navidrome::ID && !navidrome::is_set_up(module) {
+        Some("Fill in your server, name and password first.")
+    } else {
+        None
+    }
 }
 
 // asks the source once, so its page can say whether it answers
 pub async fn check(http: &reqwest::Client, module: &Module) -> Result<String, String> {
     match module.id.as_str() {
         jiosaavn::ID => jiosaavn::check(http).await,
+        monochrome::ID => monochrome::check(),
         navidrome::ID => navidrome::check(http, module).await,
         _ => Err("There's nothing to check here.".into()),
     }
+}
+
+pub async fn search_tracks(http: &reqwest::Client, module: &Module, query: &str) -> Result<Vec<SongItem>, String> {
+    if module.id != monochrome::ID {
+        return Err("This source doesn't provide catalog search.".into());
+    }
+    monochrome::search(http, query).await
+}
+
+pub async fn play_track(http: &reqwest::Client, module: &Module, track_id: &str) -> Result<Found, String> {
+    if module.id != monochrome::ID {
+        return Err("This source doesn't provide direct track playback.".into());
+    }
+    monochrome::play_track(http, module, track_id).await
+}
+
+pub async fn authenticate_monochrome(http: &reqwest::Client, token: &str) -> Result<String, String> {
+    monochrome::authenticate(http, token).await
 }
 
 fn value(module: &Module, key: &str) -> String {

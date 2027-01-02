@@ -22,6 +22,7 @@ const BUILT_IN: &[BuiltIn] = &[
     BuiltIn { id: DEFAULT_LOOK, enabled: true, files: files!("looks/mochy": "manifest.json", "look.css") },
     BuiltIn { id: "look.classic", enabled: false, files: files!("looks/classic": "manifest.json", "look.css") },
     BuiltIn { id: "source.jiosaavn", enabled: false, files: files!("sources/jiosaavn": "manifest.json") },
+    BuiltIn { id: "monochrome", enabled: false, files: files!("sources/monochrome-native": "manifest.json", "icon.svg") },
     BuiltIn { id: "source.navidrome", enabled: false, files: files!("sources/navidrome": "manifest.json", "icon.svg") },
     BuiltIn { id: YOUTUBE_MUSIC, enabled: true, files: files!("sources/youtube-music": "manifest.json", "icon.svg") },
 ];
@@ -125,5 +126,22 @@ mod tests {
         modules.iter_mut().for_each(|module| module.enabled = false);
         settle(&mut modules);
         assert!(modules.iter().any(|m| m.enabled && m.id == DEFAULT_LOOK));
+    }
+
+    #[test]
+    fn the_old_monochrome_bridge_becomes_the_native_source() {
+        let mut modules = Vec::new();
+        refresh(&mut modules);
+        let mut old = modules.iter().find(|module| module.id == "source.jiosaavn").unwrap().clone();
+        old.id = "monochrome".into();
+        old.enabled = true;
+        modules = vec![old];
+
+        refresh(&mut modules);
+
+        let native = modules.iter().find(|module| module.id == "monochrome").unwrap();
+        assert!(native.enabled);
+        assert_eq!(native.base, "Comes with Mochy");
+        assert!(native.plays_songs());
     }
 }

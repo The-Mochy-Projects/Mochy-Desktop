@@ -26,7 +26,7 @@ enum State {
     Asking { song: String, place: String },
     // the old source keeps playing until the new one has caught up with it
     Filling { song: String, place: String, found: Playable },
-    Missing { song: String, place: String },
+    Missing { song: String, place: String, reason: String },
     Done { at: f32 },
 }
 
@@ -43,8 +43,11 @@ impl PlayFrom {
         }
     }
 
-    fn is_missing(&self, song: Option<&str>, at: &str) -> bool {
-        matches!(&self.state, State::Missing { song: id, place } if Some(id.as_str()) == song && place == at)
+    fn missing_reason(&self, song: Option<&str>, at: &str) -> Option<&str> {
+        match &self.state {
+            State::Missing { song: id, place, reason } if Some(id.as_str()) == song && place == at => Some(reason),
+            _ => None,
+        }
     }
 
     fn drop_waiting(&mut self) {
@@ -67,7 +70,7 @@ impl Shell {
         match result {
             Ok(found) if waiting => self.play_from.state = State::Filling { song: song_id, place: from, found },
             Ok(found) => found.buffer.abandon(),
-            Err(_) if waiting => self.play_from.state = State::Missing { song: song_id, place: from },
+            Err(reason) if waiting => self.play_from.state = State::Missing { song: song_id, place: from, reason },
             Err(_) => {}
         }
     }
@@ -93,7 +96,8 @@ impl Shell {
         }
         let State::Filling { song, place, found } = std::mem::take(&mut self.play_from.state) else { return };
         if found.buffer.failed() {
-            self.play_from.state = State::Missing { song, place };
+            let reason = found.buffer.failure().unwrap_or_else(|| "The audio transfer failed.".into());
+            self.play_from.state = State::Missing { song, place, reason };
             return;
         }
         self.play_from.state = State::Done { at: now };
@@ -152,9 +156,10 @@ fn is_playing(shell: &Shell, module: &Module) -> bool {
 fn source_row<'a>(shell: &mut Shell, ui: &mut Ui, me: Id, module: &Module, options: Vec<Quality>) -> El<'a> {
     let song = shell.current.as_ref().map(|song| song.id.clone());
     let playing = is_playing(shell, module);
+    let failure = shell.play_from.missing_reason(song.as_deref(), &module.id).map(str::to_string);
     let detail = if shell.play_from.working_on() == Some(module.id.as_str()) {
         "Fetching the song…"
-    } else if shell.play_from.is_missing(song.as_deref(), &module.id) {
+    } else if failure.is_some() {
         "Couldn't get this song here."
     } else if playing {
         "Playing from here now"
@@ -162,7 +167,11 @@ fn source_row<'a>(shell: &mut Shell, ui: &mut Ui, me: Id, module: &Module, optio
         "Tap to play from here"
     };
     let lit = hover(ui, me).max(if playing { 0.6 } else { 0.0 });
-    let words = col().grow(1.0).min_w(0.0).gap(2.0).child(text_raw(module.name.clone(), bold(14.0, *TEXT).lines(1))).child(text(detail, font(12.0, MUTED)));
+    let detail = match failure {
+        Some(reason) => text_raw(reason, font(12.0, MUTED).lines(2)),
+        None => text(detail, font(12.0, MUTED)),
+    };
+    let words = col().grow(1.0).min_w(0.0).gap(2.0).child(text_raw(module.name.clone(), bold(14.0, *TEXT).lines(1))).child(detail);
     let top = row().w_full().gap(12.0).align_center().child(module_parts::logo(shell, module, 40.0, 0.3)).child(words);
     let mut card = col().id(me).w_full().pad(12.0, 12.0, 12.0, 12.0).gap(10.0).radius(16.0).bg(MENU_TILE.lerp(*MENU_LIT, lit)).child(top);
     if !options.is_empty() {
